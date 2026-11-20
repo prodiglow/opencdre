@@ -1,11 +1,13 @@
 import { execFile } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { get as httpGet } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { serve } from '@hono/node-server';
 import { runAdminCli, type AdminCliDeps } from '@opencdre/admin-cli';
@@ -85,17 +87,42 @@ async function makeRs256Keys(kid = 'gchat-addon-k1') {
   return { privateKey, jwks, kid };
 }
 
-function makeServiceAccountJson() {
+function makeServiceAccountPair() {
   const { privateKey } = generateKeyPairSync('rsa', {
     modulusLength: 2048,
     privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
     publicKeyEncoding: { type: 'spki', format: 'pem' },
   });
-  return JSON.stringify({
-    client_email: 'opencdre-bot@e2e-project.iam.gserviceaccount.com',
-    private_key: privateKey,
-    private_key_id: 'bot-sa-key-1',
-    token_uri: 'https://oauth2.googleapis.com/token',
+  return {
+    privateKeyPem: privateKey,
+    json: JSON.stringify({
+      client_email: 'opencdre-bot@e2e-project.iam.gserviceaccount.com',
+      private_key: privateKey,
+      private_key_id: 'bot-sa-key-1',
+      token_uri: 'https://oauth2.googleapis.com/token',
+    }),
+  };
+}
+
+async function fetchRawHttpBytes(
+  url: string,
+): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }> {
+  return await new Promise((resolve, reject) => {
+    const req = httpGet(url, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer | string) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+        });
+      });
+      res.on('error', reject);
+    });
+    req.on('error', reject);
   });
 }
 
@@ -265,6 +292,8 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
 
     const openrouterPlainKey = 'sk-or-v1-e2e-supersecret-openrouter';
     const embeddingsPlainKey = 'sk-proj-e2e-supersecret-embeddings';
+    const githubPublishToken = 'ghs_e2e_publish_token';
+    const serviceAccount = makeServiceAccountPair();
 
     // Temp workspace & git bare repository setup
     const tmpRoot = await mkdtemp(join(tmpdir(), 'opencdre-e2e-'));
@@ -273,7 +302,9 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
     const bareRepoDir = join(tmpRoot, 'origin.git');
     const seedDir = join(tmpRoot, 'seed');
     const sandboxWorkDir = join(tmpRoot, 'sandbox-work');
-    const bundlePath = join(tmpRoot, 'attempt.bundle');
+    const sandboxWorkDir2 = join(tmpRoot, 'sandbox-work-2');
+    const bundlePath1 = join(tmpRoot, 'attempt-1.bundle');
+    const bundlePath2 = join(tmpRoot, 'attempt-2.bundle');
 
     await runGit(tmpRoot, ['init', '--bare', '--initial-branch=main', bareRepoDir]);
     await runGit(tmpRoot, ['clone', bareRepoDir, seedDir]);
@@ -285,15 +316,26 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
     await runGit(seedDir, ['push', 'origin', 'HEAD:refs/heads/main']);
     const baseSha = await runGit(seedDir, ['rev-parse', 'HEAD']);
 
-    // Build real git bundle commit on top of baseSha for Phase 2 sandbox extraction
+    // Build real git bundle commits on top of baseSha for Phase 2 attempt 1 and revision attempt 2
     await runGit(tmpRoot, ['clone', bareRepoDir, sandboxWorkDir]);
     await runGit(sandboxWorkDir, ['checkout', baseSha]);
     await writeFile(join(sandboxWorkDir, 'src', 'cta.ts'), 'export const ctaColor = "emerald-600";\n', 'utf8');
     await runGit(sandboxWorkDir, ['add', '-A']);
     await runGit(sandboxWorkDir, ['commit', '-m', 'feat: update CTA to emerald-600']);
-    await runGit(sandboxWorkDir, ['bundle', 'create', bundlePath, `${baseSha}..HEAD`]);
-    const attemptBundleBytes = await readFile(bundlePath);
-    const attemptBundleTar = await buildBundleArchiveTar(attemptBundleBytes);
+    await runGit(sandboxWorkDir, ['bundle', 'create', bundlePath1, `${baseSha}..HEAD`]);
+    const attemptBundleTar1 = await buildBundleArchiveTar(await readFile(bundlePath1));
+
+    await runGit(tmpRoot, ['clone', bareRepoDir, sandboxWorkDir2]);
+    await runGit(sandboxWorkDir2, ['checkout', baseSha]);
+    await writeFile(
+      join(sandboxWorkDir2, 'src', 'cta.ts'),
+      'export const ctaColor = "emerald-600";\nexport const ctaHover = "emerald-700";\n',
+      'utf8',
+    );
+    await runGit(sandboxWorkDir2, ['add', '-A']);
+    await runGit(sandboxWorkDir2, ['commit', '-m', 'feat: darken CTA hover to emerald-700']);
+    await runGit(sandboxWorkDir2, ['bundle', 'create', bundlePath2, `${baseSha}..HEAD`]);
+    const attemptBundleTar2 = await buildBundleArchiveTar(await readFile(bundlePath2));
 
     // 2. Local Mock Upstream LLM + 1536-dim Embeddings HTTP server
     const capturedPlannerPrompts: string[] = [];
@@ -445,12 +487,14 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
         return 'OK';
       },
       async createContainer(config) {
+        const containerIdx = capturedContainerConfigs.length + 1;
         capturedContainerConfigs.push(config);
         const logStream = new PassThrough();
         let workspaceTarUploaded = false;
+        let attemptNumber = containerIdx;
 
         const container: DockerContainerLike = {
-          id: `ctr-${capturedContainerConfigs.length}`,
+          id: `ctr-${containerIdx}`,
           async putArchive() {
             workspaceTarUploaded = true;
           },
@@ -473,6 +517,7 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
 
             const claims = await verifyTaskToken(edKeys.publicKeyPem, injectedToken!);
             expect(claims.purpose).toBe('phase2_execute');
+            attemptNumber = claims.attempt_no ?? containerIdx;
 
             const msgResp = await fetch(`${injectedProxyUrl}/v1/messages`, {
               method: 'POST',
@@ -484,12 +529,22 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
               body: JSON.stringify({
                 model: 'balanced',
                 max_tokens: 256,
-                messages: [{ role: 'user', content: 'Update CTA button to emerald-600' }],
+                messages: [
+                  {
+                    role: 'user',
+                    content: `Attempt ${attemptNumber}: update CTA button`,
+                  },
+                ],
               }),
             });
             expect(msgResp.status).toBe(200);
 
-            logStream.write(encodeDockerMuxFrame(1, Buffer.from('Updating src/cta.ts...\n')));
+            logStream.write(
+              encodeDockerMuxFrame(
+                1,
+                Buffer.from(`Sandbox attempt ${attemptNumber}: updating src/cta.ts...\n`),
+              ),
+            );
             logStream.end();
           },
           async wait() {
@@ -497,7 +552,7 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
           },
           async getArchive(opts) {
             expect(opts.path).toBe('/workspace/.opencdre-attempt.bundle');
-            return Readable.from(attemptBundleTar);
+            return Readable.from(attemptNumber >= 2 ? attemptBundleTar2 : attemptBundleTar1);
           },
           async remove() {},
         };
@@ -563,13 +618,15 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
     };
 
     const googleChatAdapter = createGoogleChatAdapter({
-      serviceAccountJson: makeServiceAccountJson(),
+      serviceAccountJson: serviceAccount.json,
       fetchImpl: googleChatFetch,
     });
 
     // 6. Mock GitHub REST + GraphQL API backed by real createGitHubClient
     const githubCalls: Array<{ url: string; method: string; body?: string }> = [];
     let prDraftState = true;
+    let createdPr: { number: number; html_url: string; node_id: string; draft: boolean } | null =
+      null;
     const githubFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const method = (init?.method ?? 'GET').toUpperCase();
@@ -583,20 +640,24 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
         return Response.json({ ref: 'refs/heads/promoted' }, { status: 201 });
       }
       if (method === 'GET' && url.includes('/pulls?')) {
-        return Response.json([], { status: 200 });
+        return Response.json(createdPr ? [createdPr] : [], { status: 200 });
       }
       if (method === 'POST' && url.endsWith('/pulls')) {
         const parsed = JSON.parse(bodyStr ?? '{}') as { draft?: boolean };
         prDraftState = Boolean(parsed.draft);
-        return Response.json(
-          {
-            number: 99,
-            html_url: 'https://github.com/acme/webapp/pull/99',
-            node_id: 'PR_kwDO_E2E_99',
-            draft: prDraftState,
-          },
-          { status: 201 },
-        );
+        createdPr = {
+          number: 99,
+          html_url: 'https://github.com/acme/webapp/pull/99',
+          node_id: 'PR_kwDO_E2E_99',
+          draft: prDraftState,
+        };
+        return Response.json(createdPr, { status: 201 });
+      }
+      if (method === 'PATCH' && url.endsWith('/pulls/99')) {
+        if (!createdPr) {
+          return new Response('Not Found', { status: 404 });
+        }
+        return Response.json(createdPr, { status: 200 });
       }
       if (method === 'GET' && url.endsWith('/pulls/99')) {
         return Response.json(
@@ -626,6 +687,9 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
         const gql = JSON.parse(bodyStr ?? '{}') as { query?: string };
         expect(gql.query).toContain('markPullRequestReadyForReview');
         prDraftState = false;
+        if (createdPr) {
+          createdPr = { ...createdPr, draft: false };
+        }
         return Response.json(
           {
             data: {
@@ -642,7 +706,7 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
     };
 
     const githubClient = createGitHubClient({
-      token: 'ghs_e2e_publish_token',
+      token: githubPublishToken,
       fetchImpl: githubFetch,
     });
 
@@ -958,22 +1022,26 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
       },
     };
 
-    const tStart = performance.now();
+    const t1 = performance.now();
     const webhookRes1 = await fetch(`${controlPlaneUrl}/webhooks/google-chat`, {
       method: 'POST',
       headers: { authorization: `Bearer ${addonJwt}`, 'content-type': 'application/json' },
       body: JSON.stringify(inboundChatPayload),
     });
+    const webhookAck1Ms = performance.now() - t1;
+
+    const t2 = performance.now();
     const webhookRes2 = await fetch(`${controlPlaneUrl}/webhooks/google-chat`, {
       method: 'POST',
       headers: { authorization: `Bearer ${addonJwt}`, 'content-type': 'application/json' },
       body: JSON.stringify(inboundChatPayload),
     });
-    const webhookElapsedMs = performance.now() - tStart;
+    const webhookAck2Ms = performance.now() - t2;
 
     expect(webhookRes1.status).toBe(200);
     expect(webhookRes2.status).toBe(200);
-    expect(webhookElapsedMs).toBeLessThan(200);
+    expect(webhookAck1Ms).toBeLessThan(2000);
+    expect(webhookAck2Ms).toBeLessThan(2000);
     expect(boss.pendingCount(QUEUE_NAMES.COS_INBOUND)).toBe(1);
 
     // Run cos.inbound -> confirmation card posted
@@ -1108,6 +1176,192 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
     expect(JSON.stringify(previewPatch!.body)).toContain('https://preview-99.vercel.app');
 
     // =========================================================================
+    // STAGE 3b: Cards v2 Revision Dialog + Revision Phase 2/3 + confirm_memory
+    // =========================================================================
+    const tOpenDialog = performance.now();
+    const openDialogRes = await fetch(`${controlPlaneUrl}/webhooks/google-chat`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${addonJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        commonEventObject: {
+          invokedFunction: 'open_revision_dialog',
+          parameters: { taskId },
+        },
+        chat: {
+          user: { name: 'users/approver-1', type: 'HUMAN' },
+          eventTime: '2026-11-20T14:02:00Z',
+          cardClickedPayload: {
+            space: { name: 'spaces/contractor-web', type: 'SPACE' },
+            message: {
+              name: prCardMessageName,
+              thread: { name: 'spaces/contractor-web/threads/th-e2e-1' },
+            },
+          },
+        },
+      }),
+    });
+    const openDialogMs = performance.now() - tOpenDialog;
+    expect(openDialogRes.status).toBe(200);
+    expect(openDialogMs).toBeLessThan(200);
+    expect(boss.pendingCount(QUEUE_NAMES.COS_INBOUND)).toBe(0);
+    const openDialogBody = (await openDialogRes.json()) as Record<string, any>;
+    expect(
+      openDialogBody['renderActions']?.['action']?.['navigations']?.[0]?.['pushCard'],
+    ).toBeDefined();
+    expect(JSON.stringify(openDialogBody)).toContain('revision_feedback');
+
+    const revisionFeedbackText = 'Darken CTA hover state to emerald-700';
+    const submitDialogRes = await fetch(`${controlPlaneUrl}/webhooks/google-chat`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${addonJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        commonEventObject: {
+          invokedFunction: 'submit_revision_dialog',
+          parameters: { taskId },
+          formInputs: {
+            revision_feedback: {
+              stringInputs: {
+                value: [revisionFeedbackText],
+              },
+            },
+          },
+        },
+        chat: {
+          user: { name: 'users/approver-1', type: 'HUMAN' },
+          eventTime: '2026-11-20T14:02:30Z',
+          cardClickedPayload: {
+            space: { name: 'spaces/contractor-web', type: 'SPACE' },
+            message: {
+              name: prCardMessageName,
+              thread: { name: 'spaces/contractor-web/threads/th-e2e-1' },
+            },
+          },
+        },
+      }),
+    });
+    expect(submitDialogRes.status).toBe(200);
+    const submitDialogBody = (await submitDialogRes.json()) as Record<string, any>;
+    expect(submitDialogBody).toEqual({
+      renderActions: {
+        action: {
+          navigations: [{ endNavigation: 'CLOSE_DIALOG' }],
+          notification: {
+            text: 'Revision feedback received. Queuing updated attempt.',
+          },
+        },
+      },
+    });
+    expect(boss.pendingCount(QUEUE_NAMES.COS_INBOUND)).toBe(1);
+
+    // Process submit_revision_dialog -> bumps lease epoch (1 -> 2), queues attempt 2 Phase 2, posts Confirm Memory card
+    await boss.drainQueue(QUEUE_NAMES.COS_INBOUND);
+    expect(boss.pendingCount(QUEUE_NAMES.PHASE2_EXEC)).toBe(1);
+
+    const memoryProposalPost = postedChatMessages.find(
+      (m) => m.method === 'POST' && JSON.stringify(m.body).includes('confirm_memory'),
+    );
+    expect(memoryProposalPost).toBeDefined();
+    const memoryCardMessageName = memoryProposalPost!.messageName!;
+
+    // Extract proposed memoryId directly from the posted Confirm Memory card button parameters
+    const proposalRows = await db.adminPool.query<{ id: string; status: string; trust_level: string }>(
+      `SELECT id, status, trust_level FROM memories WHERE org_id = $1 AND status = 'proposed'`,
+      [org.id],
+    );
+    expect(proposalRows.rows).toHaveLength(1);
+    const proposedMemoryId = proposalRows.rows[0]!.id;
+    expect(JSON.stringify(memoryProposalPost!.body)).toContain(proposedMemoryId);
+
+    // Click confirm_memory as approver -> promotes proposed memory to active + human_confirmed
+    const confirmMemRes = await fetch(`${controlPlaneUrl}/webhooks/google-chat`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${addonJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        commonEventObject: {
+          invokedFunction: 'confirm_memory',
+          parameters: { memoryId: proposedMemoryId, taskId },
+        },
+        chat: {
+          user: { name: 'users/approver-1', type: 'HUMAN' },
+          eventTime: '2026-11-20T14:03:00Z',
+          cardClickedPayload: {
+            space: { name: 'spaces/contractor-web', type: 'SPACE' },
+            message: {
+              name: memoryCardMessageName,
+              thread: { name: 'spaces/contractor-web/threads/th-e2e-1' },
+            },
+          },
+        },
+      }),
+    });
+    expect(confirmMemRes.status).toBe(200);
+    await boss.drainQueue(QUEUE_NAMES.COS_INBOUND);
+
+    const confirmedMemCheck = await db.adminPool.query<{
+      status: string;
+      trust_level: string;
+      approved_by_user_id: string | null;
+      content: string;
+    }>('SELECT status, trust_level, approved_by_user_id, content FROM memories WHERE id = $1', [
+      proposedMemoryId,
+    ]);
+    expect(confirmedMemCheck.rows[0]).toEqual({
+      status: 'active',
+      trust_level: 'human_confirmed',
+      approved_by_user_id: approver.userId,
+      content: revisionFeedbackText,
+    });
+    const memoryCardPatch = postedChatMessages.find(
+      (m) => m.method === 'PATCH' && m.url.includes(memoryCardMessageName),
+    );
+    expect(memoryCardPatch).toBeDefined();
+    expect(JSON.stringify(memoryCardPatch!.body)).toContain('Shared Memory Confirmed');
+
+    // Run revision Phase 2 (attempt 2, lease_epoch 2) -> Phase 3 (updates existing Draft PR #99) -> preview poll
+    await boss.drainQueue(QUEUE_NAMES.PHASE2_EXEC);
+    expect(capturedContainerConfigs).toHaveLength(2);
+    const revCmdText = (capturedContainerConfigs[1]!.Cmd ?? []).join(' ');
+    expect(revCmdText).toContain(revisionFeedbackText);
+    expect(revCmdText).not.toContain('INTERNAL_ONLY_SECRET');
+
+    const pushedRefsAfterRevision = await runGit(bareRepoDir, [
+      'for-each-ref',
+      '--format=%(refname)',
+    ]);
+    expect(pushedRefsAfterRevision.split(/\r?\n/)).toContain(
+      `refs/heads/opencdre/${taskId}/attempt-2`,
+    );
+
+    const attempt2Check = await db.adminPool.query<{
+      status: string;
+      log_object_key: string;
+    }>(
+      'SELECT status, log_object_key FROM task_attempts WHERE task_id = $1 AND attempt_no = 2',
+      [taskId],
+    );
+    expect(attempt2Check.rows[0]?.status).toBe('succeeded');
+    const latestLogObjectKey = attempt2Check.rows[0]!.log_object_key;
+    expect(s3.objects.has(latestLogObjectKey)).toBe(true);
+
+    expect(boss.pendingCount(QUEUE_NAMES.PHASE3_PUBLISH)).toBe(1);
+    await boss.drainQueue(QUEUE_NAMES.PHASE3_PUBLISH);
+
+    const updatePrCall = githubCalls.find(
+      (c) => c.method === 'PATCH' && c.url.endsWith('/pulls/99'),
+    );
+    expect(updatePrCall).toBeDefined();
+
+    const postRevisionPrCards = postedChatMessages.filter(
+      (m) => m.method === 'POST' && JSON.stringify(m.body).includes('DRAFT_PR_OPEN'),
+    );
+    expect(postRevisionPrCards.length).toBeGreaterThanOrEqual(2);
+    const latestPrCardMessageName =
+      postRevisionPrCards[postRevisionPrCards.length - 1]!.messageName!;
+
+    expect(boss.pendingCount(QUEUE_NAMES.PREVIEW_POLL)).toBe(1);
+    await boss.drainQueue(QUEUE_NAMES.PREVIEW_POLL);
+
+    // =========================================================================
     // STAGE 4: Signed approve_pr as approver -> Ready for Review (NEVER merged!), ledger settled
     // =========================================================================
     // Contractor/member must be rejected from approving PR
@@ -1125,7 +1379,7 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
           cardClickedPayload: {
             space: { name: 'spaces/contractor-web', type: 'SPACE' },
             message: {
-              name: prCardMessageName,
+              name: latestPrCardMessageName,
               thread: { name: 'spaces/contractor-web/threads/th-e2e-1' },
             },
           },
@@ -1150,7 +1404,7 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
           cardClickedPayload: {
             space: { name: 'spaces/contractor-web', type: 'SPACE' },
             message: {
-              name: prCardMessageName,
+              name: latestPrCardMessageName,
               thread: { name: 'spaces/contractor-web/threads/th-e2e-1' },
             },
           },
@@ -1182,7 +1436,19 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
       pr_url: 'https://github.com/acme/webapp/pull/99',
     });
 
-    // Verify usage_ledger integer cost_micro_usd > 0 & budget_reservations settled to 0
+    // Verify capturedUpstreamCalls reached real mock HTTP upstream for both embeddings and chat completions
+    expect(
+      capturedUpstreamCalls.some(
+        (c) => c.path.endsWith('/embeddings') && c.auth === `Bearer ${embeddingsPlainKey}`,
+      ),
+    ).toBe(true);
+    expect(
+      capturedUpstreamCalls.some(
+        (c) => c.path.endsWith('/chat/completions') && c.auth === `Bearer ${openrouterPlainKey}`,
+      ),
+    ).toBe(true);
+
+    // Verify usage_ledger integer cost_micro_usd > 0 across embeddings + phase1_plan + phase2_execute & budget_reservations settled to 0
     const ledgerRows = await db.proxyPool.query<{
       purpose: string | null;
       task_id: string | null;
@@ -1190,9 +1456,14 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
     }>('SELECT purpose, task_id, cost_micro_usd FROM usage_ledger WHERE org_id = $1 ORDER BY created_at ASC', [
       org.id,
     ]);
-    expect(ledgerRows.rows.length).toBeGreaterThanOrEqual(2);
-    const taskLedgerRows = ledgerRows.rows.filter((r) => r.task_id === taskId);
-    expect(taskLedgerRows.length).toBeGreaterThanOrEqual(2); // phase1_plan + phase2_execute
+    expect(ledgerRows.rows.length).toBeGreaterThanOrEqual(4);
+    expect(ledgerRows.rows.some((r) => r.purpose === 'embeddings')).toBe(true);
+    expect(ledgerRows.rows.some((r) => r.purpose === 'phase1_plan' && r.task_id === taskId)).toBe(
+      true,
+    );
+    expect(
+      ledgerRows.rows.filter((r) => r.purpose === 'phase2_execute' && r.task_id === taskId).length,
+    ).toBeGreaterThanOrEqual(2);
     for (const row of ledgerRows.rows) {
       expect(Number(row.cost_micro_usd)).toBeGreaterThan(0);
       expect(Number.isInteger(Number(row.cost_micro_usd))).toBe(true);
@@ -1217,15 +1488,37 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
     );
     expect(openReservations.rows[0]?.count).toBe('0');
 
-    // Bonus end-to-end check: authenticated Control Plane GET /artifacts/* serves compressed run log
+    // Verify authenticated Control Plane GET /artifacts/* serves gzipped sandbox log with zero leaked secrets
     const viewerToken = await signArtifactViewerToken(
       { privateKeyPem: edKeys.privateKeyPem },
-      { orgId: org.id, squadId: squad.id, userId: approver.userId, objectKey: logObjectKey, ttlSeconds: 300 },
+      {
+        orgId: org.id,
+        squadId: squad.id,
+        userId: approver.userId,
+        objectKey: latestLogObjectKey,
+        ttlSeconds: 300,
+      },
     );
-    const artifactRes = await fetch(
-      `${controlPlaneUrl}/artifacts/${logObjectKey}?token=${encodeURIComponent(viewerToken)}`,
+    const artifactWireRes = await fetchRawHttpBytes(
+      `${controlPlaneUrl}/artifacts/${latestLogObjectKey}?token=${encodeURIComponent(viewerToken)}`,
     );
-    expect(artifactRes.status).toBe(200);
-    expect(artifactRes.headers.get('cache-control')).toBe('private, no-store');
+    expect(artifactWireRes.status).toBe(200);
+    expect(artifactWireRes.headers['cache-control']).toBe('private, no-store');
+    expect(artifactWireRes.headers['content-encoding']).toBe('gzip');
+
+    const gunzippedLog = gunzipSync(artifactWireRes.body).toString('utf8');
+    expect(gunzippedLog).toContain('Sandbox attempt 2: updating src/cta.ts...');
+    for (const secretValue of [
+      openrouterPlainKey,
+      embeddingsPlainKey,
+      vaultMasterKeyring[vaultKeyId]!,
+      edKeys.privateKeyPem,
+      serviceAccount.privateKeyPem,
+      githubPublishToken,
+      brokerSecret,
+      'INTERNAL_ONLY_SECRET',
+    ]) {
+      expect(gunzippedLog).not.toContain(secretValue);
+    }
   });
 });

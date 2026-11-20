@@ -65,7 +65,7 @@ export function assertUuid(value: string | undefined, label: string): string {
   if (!trimmed || !UUID_RE.test(trimmed)) {
     throw new AdminCliUsageError(`${label} must be a valid UUID`);
   }
-  return trimmed;
+  return trimmed.toLowerCase();
 }
 
 export function assertNonEmptyString(value: string | undefined, label: string): string {

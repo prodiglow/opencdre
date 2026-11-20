@@ -402,6 +402,70 @@ describe('@opencdre/admin-cli', () => {
     ).toBe(secretStdinKey);
   });
 
+  it('normalizes uppercase --org UUID to lowercase so AAD matches Postgres org_id in token-proxy', async () => {
+    const db = await createTestDb({ migrate: true });
+    activeDbs.push(db);
+    const { activeKeyId, keyring } = makeKeyring();
+    const upperKeySecret = 'sk-ant-uppercase-uuid-test-7744';
+    const { deps } = makeDeps(db, {
+      vaultMasterKeyring: keyring,
+      activeKeyId,
+      env: { ANTHROPIC_UPPER_KEY: upperKeySecret },
+    });
+
+    const org = (await runAdminCli(['org', 'init', '--name', 'Upper UUID Org'], deps)) as {
+      id: string;
+    };
+    const upperOrgId = org.id.toUpperCase();
+    expect(upperOrgId).not.toBe(org.id);
+
+    const upperResult = (await runAdminCli(
+      [
+        'key',
+        'add',
+        '--org',
+        upperOrgId,
+        '--provider',
+        'anthropic',
+        '--tier',
+        'frontier',
+        '--api-key-env',
+        'ANTHROPIC_UPPER_KEY',
+      ],
+      deps,
+    )) as { orgId: string; aad: string };
+
+    expect(upperResult.orgId).toBe(org.id.toLowerCase());
+    expect(upperResult.aad).toBe(`${org.id.toLowerCase()}:anthropic:${activeKeyId}`);
+
+    const antRowRes = await db.proxyPool.query<{
+      org_id: string;
+      provider: string;
+      key_id: string;
+      ciphertext: string;
+      iv: string;
+      tag: string;
+      aad: string;
+    }>(
+      `SELECT org_id, provider, key_id, ciphertext, iv, tag, aad
+       FROM provider_keys
+       WHERE org_id = $1 AND provider = 'anthropic'`,
+      [org.id],
+    );
+    const antRow = antRowRes.rows[0]!;
+    // Exact AAD construction from apps/token-proxy/src/router.ts: `${row.org_id}:${row.provider}:${row.key_id}`
+    expect(antRow.org_id).toBe(org.id.toLowerCase());
+    expect(antRow.aad).toBe(`${antRow.org_id}:${antRow.provider}:${antRow.key_id}`);
+    expect(
+      decryptSecret(keyring, `${antRow.org_id}:${antRow.provider}:${antRow.key_id}`, {
+        keyId: antRow.key_id,
+        ciphertext: antRow.ciphertext,
+        iv: antRow.iv,
+        tag: antRow.tag,
+      }),
+    ).toBe(upperKeySecret);
+  });
+
   it('validates skill.yaml strictly against skill-manifest schema before registering', async () => {
     const db = await createTestDb({ migrate: true });
     activeDbs.push(db);
