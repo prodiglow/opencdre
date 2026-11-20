@@ -43,6 +43,18 @@ importers:
         specifier: ^8.23.1
         version: 8.23.1
 
+  packages/brain:
+    dependencies:
+      '@opencdre/crypto':
+        specifier: workspace:*
+        version: link:../crypto
+      '@opencdre/db':
+        specifier: workspace:*
+        version: link:../db
+      '@opencdre/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
   packages/crypto:
     dependencies:
       '@opencdre/protocol':
