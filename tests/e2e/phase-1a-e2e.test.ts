@@ -1040,8 +1040,8 @@ describe('Phase 1A Full Vertical-Slice E2E (admin-cli + control-plane + token-pr
 
     expect(webhookRes1.status).toBe(200);
     expect(webhookRes2.status).toBe(200);
-    expect(webhookAck1Ms).toBeLessThan(2000);
-    expect(webhookAck2Ms).toBeLessThan(2000);
+    expect(webhookAck1Ms).toBeLessThan(200);
+    expect(webhookAck2Ms).toBeLessThan(200);
     expect(boss.pendingCount(QUEUE_NAMES.COS_INBOUND)).toBe(1);
 
     // Run cos.inbound -> confirmation card posted
