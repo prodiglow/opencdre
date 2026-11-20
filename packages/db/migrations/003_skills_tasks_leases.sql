@@ -146,11 +146,14 @@ BEGIN
   RETURN QUERY
   WITH expired_candidates AS (
     SELECT ta.id, ta.org_id, ta.squad_id, ta.task_id, ta.attempt_no, ta.lease_epoch
-    FROM task_attempts ta
+    FROM tasks t
+    JOIN task_attempts ta
+      ON ta.task_id = t.id
+     AND ta.lease_epoch = t.current_lease_epoch
     WHERE ta.status = 'running'
       AND ta.lease_expires_at < now()
     ORDER BY ta.lease_expires_at ASC
-    FOR UPDATE OF ta SKIP LOCKED
+    FOR UPDATE OF t, ta SKIP LOCKED
   ),
   marked_attempts AS (
     UPDATE task_attempts ta

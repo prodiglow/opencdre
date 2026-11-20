@@ -29,6 +29,7 @@ export async function withScopedContext<T>(
   }
 
   const client = await appPool.connect();
+  let destroyConnection = false;
   try {
     await client.query('BEGIN');
     try {
@@ -46,12 +47,16 @@ export async function withScopedContext<T>(
       try {
         await client.query('ROLLBACK');
       } catch {
-        // Preserve original callback or query failure
+        destroyConnection = true;
       }
       throw err;
     }
   } finally {
-    client.release();
+    if (destroyConnection) {
+      client.release(true);
+    } else {
+      client.release();
+    }
   }
 }
 

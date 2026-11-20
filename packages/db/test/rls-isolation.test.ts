@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   claimExpiredTaskLeases,
   createPools,
@@ -7,6 +10,7 @@ import {
   resolveChannelContext,
   runMigrations,
   withScopedContext,
+  type PoolClientLike,
   type PoolLike,
   type SqlQueryable,
 } from '../src/index.js';
@@ -402,6 +406,181 @@ describe('@opencdre/db RLS, pooled empty-GUC, migrations & role isolation', () =
       [expiredTaskId],
     );
     expect(checkAttempt.rows[0]?.status).toBe('expired');
+  });
+
+  it('test_claim_expired_task_leases_ignores_stale_epoch_attempts_without_partial_split', async () => {
+    const db = await setupDb({ migrate: true });
+
+    const orgId = randomUUID();
+    const squadId = randomUUID();
+    const staleTaskId = randomUUID();
+    const matchingTaskId = randomUUID();
+
+    await db.adminPool.query('INSERT INTO orgs (id, name) VALUES ($1, $2)', [orgId, 'Stale Epoch Org']);
+    await db.adminPool.query('INSERT INTO squads (id, org_id, name) VALUES ($1, $2, $3)', [
+      squadId,
+      orgId,
+      'Stale Epoch Squad',
+    ]);
+    await db.adminPool.query(
+      `INSERT INTO tasks (id, org_id, squad_id, skill_name, prompt, status, current_lease_epoch, max_budget_micro_usd)
+       VALUES
+         ($1, $3, $4, 'web-dev', 'Already advanced epoch', 'running', 2, 1000000),
+         ($2, $3, $4, 'web-dev', 'Matching expired epoch', 'running', 1, 1000000)`,
+      [staleTaskId, matchingTaskId, orgId, squadId],
+    );
+    await db.adminPool.query(
+      `INSERT INTO task_attempts (org_id, squad_id, task_id, attempt_no, status, lease_epoch, lease_expires_at)
+       VALUES
+         ($1, $2, $3, 1, 'running', 1, now() - interval '5 minutes'),
+         ($1, $2, $4, 1, 'running', 1, now() - interval '5 minutes')`,
+      [orgId, squadId, staleTaskId, matchingTaskId],
+    );
+
+    const claims = await claimExpiredTaskLeases(db.appPool);
+    expect(claims).toEqual([
+      {
+        orgId,
+        squadId,
+        taskId: matchingTaskId,
+        expiredAttemptNo: 1,
+        expiredLeaseEpoch: 1,
+        nextLeaseEpoch: 2,
+      },
+    ]);
+
+    const staleTaskRow = await db.adminPool.query<{ current_lease_epoch: number }>(
+      'SELECT current_lease_epoch FROM tasks WHERE id = $1',
+      [staleTaskId],
+    );
+    expect(staleTaskRow.rows[0]?.current_lease_epoch).toBe(2);
+
+    const staleAttemptRow = await db.adminPool.query<{ status: string }>(
+      'SELECT status FROM task_attempts WHERE task_id = $1 AND attempt_no = 1',
+      [staleTaskId],
+    );
+    expect(staleAttemptRow.rows[0]?.status).toBe('running');
+  });
+
+  it('destroys pooled client via release(true) when ROLLBACK or advisory unlock fails', async () => {
+    const orgId = randomUUID();
+
+    // 1. withScopedContext: ROLLBACK throws -> release(true) is called and original error propagates
+    const failingRollbackRelease = vi.fn();
+    const failingRollbackClient: PoolClientLike = {
+      async query(queryTextOrConfig) {
+        const text = typeof queryTextOrConfig === 'string' ? queryTextOrConfig : queryTextOrConfig.text;
+        if (text === 'ROLLBACK') {
+          throw new Error('rollback transport error');
+        }
+        return { rows: [], rowCount: 0, command: '' };
+      },
+      release: failingRollbackRelease,
+    };
+    const scopedPoolFailRollback: PoolLike = {
+      async connect() {
+        return failingRollbackClient;
+      },
+      async query() {
+        return { rows: [], rowCount: 0, command: '' };
+      },
+      async end() {},
+    };
+
+    await expect(
+      withScopedContext(scopedPoolFailRollback, { orgId, maxVisibility: 'internal' }, async () => {
+        throw new Error('callback failure');
+      }),
+    ).rejects.toThrow('callback failure');
+    expect(failingRollbackRelease).toHaveBeenCalledTimes(1);
+    expect(failingRollbackRelease).toHaveBeenCalledWith(true);
+
+    // 2. withScopedContext: ROLLBACK succeeds -> clean release() without true
+    const cleanRollbackRelease = vi.fn();
+    const cleanRollbackClient: PoolClientLike = {
+      async query() {
+        return { rows: [], rowCount: 0, command: '' };
+      },
+      release: cleanRollbackRelease,
+    };
+    const scopedPoolCleanRollback: PoolLike = {
+      async connect() {
+        return cleanRollbackClient;
+      },
+      async query() {
+        return { rows: [], rowCount: 0, command: '' };
+      },
+      async end() {},
+    };
+
+    await expect(
+      withScopedContext(scopedPoolCleanRollback, { orgId, maxVisibility: 'internal' }, async () => {
+        throw new Error('callback failure');
+      }),
+    ).rejects.toThrow('callback failure');
+    expect(cleanRollbackRelease).toHaveBeenCalledTimes(1);
+    expect(cleanRollbackRelease).toHaveBeenCalledWith();
+
+    // 3. runMigrations: ROLLBACK throws and advisory unlock throws -> release(true)
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'opencdre-mig-fail-'));
+    try {
+      await writeFile(path.join(tempDir, '001_fail.sql'), 'CREATE TABLE dummy_fail (id INT);\n', 'utf8');
+
+      const migRollbackRelease = vi.fn();
+      const migRollbackClient: PoolClientLike = {
+        async query(queryTextOrConfig) {
+          const text = typeof queryTextOrConfig === 'string' ? queryTextOrConfig : queryTextOrConfig.text;
+          if (text.includes('CREATE TABLE dummy_fail')) {
+            throw new Error('migration sql failure');
+          }
+          if (text === 'ROLLBACK') {
+            throw new Error('rollback failed');
+          }
+          return { rows: [], rowCount: 0, command: '' };
+        },
+        release: migRollbackRelease,
+      };
+      const migPoolFailRollback: PoolLike = {
+        async connect() {
+          return migRollbackClient;
+        },
+        async query() {
+          return { rows: [], rowCount: 0, command: '' };
+        },
+        async end() {},
+      };
+
+      await expect(runMigrations(migPoolFailRollback, tempDir)).rejects.toThrow('migration sql failure');
+      expect(migRollbackRelease).toHaveBeenCalledTimes(1);
+      expect(migRollbackRelease).toHaveBeenCalledWith(true);
+
+      const migUnlockRelease = vi.fn();
+      const migUnlockClient: PoolClientLike = {
+        async query(queryTextOrConfig) {
+          const text = typeof queryTextOrConfig === 'string' ? queryTextOrConfig : queryTextOrConfig.text;
+          if (text.includes('pg_advisory_unlock')) {
+            throw new Error('unlock failed');
+          }
+          return { rows: [], rowCount: 0, command: '' };
+        },
+        release: migUnlockRelease,
+      };
+      const migPoolFailUnlock: PoolLike = {
+        async connect() {
+          return migUnlockClient;
+        },
+        async query() {
+          return { rows: [], rowCount: 0, command: '' };
+        },
+        async end() {},
+      };
+
+      await expect(runMigrations(migPoolFailUnlock, tempDir)).resolves.toEqual(['001_fail.sql']);
+      expect(migUnlockRelease).toHaveBeenCalledTimes(1);
+      expect(migUnlockRelease).toHaveBeenCalledWith(true);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('supports createPools optional URL config, PoolLike assignability, and index createTestDb export', async () => {

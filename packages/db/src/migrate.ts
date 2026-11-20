@@ -30,6 +30,7 @@ export async function runMigrations(
   const client = await adminPool.connect();
   const applied: string[] = [];
   let lockHeld = false;
+  let destroyConnection = false;
 
   try {
     await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_ADVISORY_LOCK_ID]);
@@ -78,7 +79,7 @@ export async function runMigrations(
         try {
           await client.query('ROLLBACK');
         } catch {
-          // Preserve original migration failure
+          destroyConnection = true;
         }
         throw err;
       }
@@ -90,9 +91,13 @@ export async function runMigrations(
       try {
         await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_ID]);
       } catch {
-        // Ignore unlock errors during error teardown
+        destroyConnection = true;
       }
     }
-    client.release();
+    if (destroyConnection) {
+      client.release(true);
+    } else {
+      client.release();
+    }
   }
 }
