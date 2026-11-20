@@ -18,6 +18,39 @@ importers:
         specifier: ^5.1.1
         version: 5.1.1(@types/node@22.20.5)(vite@8.3.8(@types/node@22.20.5))
 
+  apps/control-plane:
+    dependencies:
+      '@aws-sdk/client-s3':
+        specifier: 3.1170.0
+        version: 3.1170.0
+      '@hono/node-server':
+        specifier: 2.1.7
+        version: 2.1.7(hono@4.13.19)
+      '@opencdre/channels':
+        specifier: workspace:*
+        version: link:../../packages/channels
+      '@opencdre/crypto':
+        specifier: workspace:*
+        version: link:../../packages/crypto
+      '@opencdre/db':
+        specifier: workspace:*
+        version: link:../../packages/db
+      '@opencdre/orchestrator':
+        specifier: workspace:*
+        version: link:../../packages/orchestrator
+      '@opencdre/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      hono:
+        specifier: ^4.13.19
+        version: 4.13.19
+      jose:
+        specifier: ^6.2.18
+        version: 6.2.18
+      pg-boss:
+        specifier: ^10.4.2
+        version: 10.4.2
+
   apps/sandbox-broker:
     dependencies:
       '@hono/node-server':
@@ -65,6 +98,33 @@ importers:
         specifier: ^8.23.1
         version: 8.23.1
 
+  apps/worker:
+    dependencies:
+      '@aws-sdk/client-s3':
+        specifier: 3.1170.0
+        version: 3.1170.0
+      '@opencdre/channels':
+        specifier: workspace:*
+        version: link:../../packages/channels
+      '@opencdre/db':
+        specifier: workspace:*
+        version: link:../../packages/db
+      '@opencdre/github':
+        specifier: workspace:*
+        version: link:../../packages/github
+      '@opencdre/orchestrator':
+        specifier: workspace:*
+        version: link:../../packages/orchestrator
+      '@opencdre/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@opencdre/sandbox':
+        specifier: workspace:*
+        version: link:../../packages/sandbox
+      pg-boss:
+        specifier: ^10.4.2
+        version: 10.4.2
+
   packages/brain:
     dependencies:
       '@opencdre/crypto':
@@ -76,6 +136,15 @@ importers:
       '@opencdre/protocol':
         specifier: workspace:*
         version: link:../protocol
+
+  packages/channels:
+    dependencies:
+      '@opencdre/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      jose:
+        specifier: ^6.2.18
+        version: 6.2.18
 
   packages/crypto:
     dependencies:
