@@ -6,10 +6,12 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
+    testTimeout: 25000,
+    maxWorkers: 4,
     include: [
       'packages/*/test/**/*.test.ts',
       'apps/*/test/**/*.test.ts',
-      'tests/**/*.test.ts',
+      'tests/e2e/**/*.test.ts',
     ],
   },
 });

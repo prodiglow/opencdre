@@ -8,15 +8,84 @@ importers:
 
   .:
     devDependencies:
+      '@aws-sdk/client-s3':
+        specifier: 3.1170.0
+        version: 3.1170.0
+      '@hono/node-server':
+        specifier: 2.1.7
+        version: 2.1.7(hono@4.13.19)
+      '@opencdre/admin-cli':
+        specifier: workspace:*
+        version: link:apps/admin-cli
+      '@opencdre/brain':
+        specifier: workspace:*
+        version: link:packages/brain
+      '@opencdre/channels':
+        specifier: workspace:*
+        version: link:packages/channels
+      '@opencdre/control-plane':
+        specifier: workspace:*
+        version: link:apps/control-plane
+      '@opencdre/crypto':
+        specifier: workspace:*
+        version: link:packages/crypto
+      '@opencdre/db':
+        specifier: workspace:*
+        version: link:packages/db
+      '@opencdre/github':
+        specifier: workspace:*
+        version: link:packages/github
+      '@opencdre/orchestrator':
+        specifier: workspace:*
+        version: link:packages/orchestrator
+      '@opencdre/protocol':
+        specifier: workspace:*
+        version: link:packages/protocol
+      '@opencdre/sandbox':
+        specifier: workspace:*
+        version: link:packages/sandbox
+      '@opencdre/sandbox-broker':
+        specifier: workspace:*
+        version: link:apps/sandbox-broker
+      '@opencdre/token-proxy':
+        specifier: workspace:*
+        version: link:apps/token-proxy
+      '@opencdre/worker':
+        specifier: workspace:*
+        version: link:apps/worker
       '@types/node':
         specifier: ^22.20.0
         version: 22.20.5
+      jose:
+        specifier: ^6.2.18
+        version: 6.2.18
+      tar-stream:
+        specifier: ^3.2.2
+        version: 3.2.2(bare-buffer@3.7.3)
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
       vitest:
         specifier: ^5.1.1
-        version: 5.1.1(@types/node@22.20.5)(vite@8.3.8(@types/node@22.20.5))
+        version: 5.1.1(@types/node@22.20.5)(vite@8.3.8(@types/node@22.20.5)(yaml@2.9.1))
+
+  apps/admin-cli:
+    dependencies:
+      '@opencdre/brain':
+        specifier: workspace:*
+        version: link:../../packages/brain
+      '@opencdre/crypto':
+        specifier: workspace:*
+        version: link:../../packages/crypto
+      '@opencdre/db':
+        specifier: workspace:*
+        version: link:../../packages/db
+      '@opencdre/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      yaml:
+        specifier: ^2.7.0
+        version: 2.9.1
 
   apps/control-plane:
     dependencies:
@@ -1173,6 +1242,11 @@ packages:
     resolution: {integrity: sha512-0pfFzegeDWJHJIAmTLRP2DwHjdF5s7jo9tuztdQxAhINCdvS+3nGINqPd00AphqJR/0LhANUS6/+7SCb98YOfA==}
     engines: {node: '>=10'}
 
+  yaml@2.9.1:
+    resolution: {integrity: sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw==}
+    engines: {node: '>= 14.6'}
+    hasBin: true
+
   yargs-parser@21.1.1:
     resolution: {integrity: sha512-tVpsJW7DdjecAiFpbIB1e3qxIQsE6NoPc5/eTdrbbIC4h0LVsWhnoa3g+m2HclBIujHzsxZ4VJVA+GUuc2/LBw==}
     engines: {node: '>=12'}
@@ -1565,14 +1639,14 @@ snapshots:
     dependencies:
       '@types/node': 18.19.130
 
-  '@vitest/mocker@5.1.1(vite@8.3.8(@types/node@22.20.5))':
+  '@vitest/mocker@5.1.1(vite@8.3.8(@types/node@22.20.5)(yaml@2.9.1))':
     dependencies:
       '@jridgewell/trace-mapping': 0.3.31
       '@vitest/spy': 5.1.1
       estree-walker: 3.0.3
       magic-string: 1.4.5
     optionalDependencies:
-      vite: 8.3.8(@types/node@22.20.5)
+      vite: 8.3.8(@types/node@22.20.5)(yaml@2.9.1)
 
   '@vitest/spy@5.1.1': {}
 
@@ -2058,7 +2132,7 @@ snapshots:
 
   util-deprecate@1.0.2: {}
 
-  vite@8.3.8(@types/node@22.20.5):
+  vite@8.3.8(@types/node@22.20.5)(yaml@2.9.1):
     dependencies:
       lightningcss: 1.33.0
       picomatch: 4.0.7
@@ -2068,11 +2142,12 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.20.5
       fsevents: 2.3.3
+      yaml: 2.9.1
 
-  vitest@5.1.1(@types/node@22.20.5)(vite@8.3.8(@types/node@22.20.5)):
+  vitest@5.1.1(@types/node@22.20.5)(vite@8.3.8(@types/node@22.20.5)(yaml@2.9.1)):
     dependencies:
       '@types/chai': 5.2.3
-      '@vitest/mocker': 5.1.1(vite@8.3.8(@types/node@22.20.5))
+      '@vitest/mocker': 5.1.1(vite@8.3.8(@types/node@22.20.5)(yaml@2.9.1))
       chai: 6.3.0
       es-module-lexer: 2.3.2
       expect-type: 1.4.0
@@ -2083,7 +2158,7 @@ snapshots:
       tinybench: 6.2.4
       tinyexec: 1.3.1
       tinyglobby: 0.2.17
-      vite: 8.3.8(@types/node@22.20.5)
+      vite: 8.3.8(@types/node@22.20.5)(yaml@2.9.1)
       why-is-node-running: 3.2.1
     optionalDependencies:
       '@types/node': 22.20.5
@@ -2103,6 +2178,8 @@ snapshots:
   xtend@4.0.2: {}
 
   y18n@5.0.8: {}
+
+  yaml@2.9.1: {}
 
   yargs-parser@21.1.1: {}
 

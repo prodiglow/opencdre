@@ -1,0 +1,30 @@
+{
+  "name": "@opencdre/admin-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./src/index.ts",
+  "bin": {
+    "opencdre-admin": "./dist/index.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@opencdre/brain": "workspace:*",
+    "@opencdre/crypto": "workspace:*",
+    "@opencdre/db": "workspace:*",
+    "@opencdre/protocol": "workspace:*",
+    "yaml": "^2.7.0"
+  }
+}

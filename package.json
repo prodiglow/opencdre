@@ -14,7 +14,24 @@
     "docker:build:sandbox": "docker build -t opencdre-sandbox:latest docker/sandbox"
   },
   "devDependencies": {
+    "@aws-sdk/client-s3": "3.1170.0",
+    "@hono/node-server": "2.1.7",
+    "@opencdre/admin-cli": "workspace:*",
+    "@opencdre/brain": "workspace:*",
+    "@opencdre/channels": "workspace:*",
+    "@opencdre/control-plane": "workspace:*",
+    "@opencdre/crypto": "workspace:*",
+    "@opencdre/db": "workspace:*",
+    "@opencdre/github": "workspace:*",
+    "@opencdre/orchestrator": "workspace:*",
+    "@opencdre/protocol": "workspace:*",
+    "@opencdre/sandbox": "workspace:*",
+    "@opencdre/sandbox-broker": "workspace:*",
+    "@opencdre/token-proxy": "workspace:*",
+    "@opencdre/worker": "workspace:*",
     "@types/node": "^22.20.0",
+    "jose": "^6.2.18",
+    "tar-stream": "^3.2.2",
     "typescript": "^5.9.3",
     "vitest": "^5.1.1"
   }
