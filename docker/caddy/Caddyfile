@@ -1,0 +1,19 @@
+{$OPENCDRE_PUBLIC_HOST:localhost} {
+	encode gzip zstd
+
+	handle /webhooks/* {
+		reverse_proxy control-plane:3000
+	}
+
+	handle /artifacts/* {
+		reverse_proxy control-plane:3000
+	}
+
+	handle /healthz {
+		reverse_proxy control-plane:3000
+	}
+
+	handle {
+		respond 404
+	}
+}

@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opencdre.dev/schemas/runner-envelope.schema.json",
+  "title": "RunnerEnvelope",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/TaskAssignEnvelope" },
+    { "$ref": "#/$defs/TaskAckEnvelope" },
+    { "$ref": "#/$defs/TaskEventEnvelope" },
+    { "$ref": "#/$defs/TaskResultEnvelope" },
+    { "$ref": "#/$defs/TaskCancelEnvelope" },
+    { "$ref": "#/$defs/RunnerHeartbeatEnvelope" }
+  ],
+  "$defs": {
+    "TaskAssignEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "type",
+        "seq",
+        "idempotency_key",
+        "timestamp",
+        "org_id",
+        "squad_id",
+        "task_id",
+        "attempt_no",
+        "lease_epoch",
+        "fencing_token",
+        "runner_mode",
+        "repo",
+        "base_sha",
+        "prompt",
+        "verification_commands",
+        "max_budget_micro_usd",
+        "allowed_models",
+        "allow_workflow_edits"
+      ],
+      "properties": {
+        "protocol_version": { "type": "string", "const": "1.0" },
+        "type": { "type": "string", "const": "task.assign" },
+        "seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "idempotency_key": { "type": "string", "minLength": 1 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "org_id": { "type": "string", "minLength": 1 },
+        "squad_id": { "type": "string", "minLength": 1 },
+        "task_id": { "type": "string", "minLength": 1 },
+        "attempt_no": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "fencing_token": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "runner_mode": { "type": "string", "enum": ["mode_a_local", "mode_b_sandbox"] },
+        "repo": { "type": "string", "minLength": 1 },
+        "base_sha": { "type": "string", "minLength": 1 },
+        "prompt": { "type": "string", "minLength": 1 },
+        "context_pack": { "type": "string" },
+        "verification_commands": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "max_budget_micro_usd": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "allowed_models": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "allow_workflow_edits": { "type": "boolean" },
+        "task_token": { "type": "string", "minLength": 1 }
+      }
+    },
+    "TaskAckEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "type",
+        "seq",
+        "idempotency_key",
+        "timestamp",
+        "task_id",
+        "attempt_no",
+        "lease_epoch",
+        "fencing_token",
+        "node_id"
+      ],
+      "properties": {
+        "protocol_version": { "type": "string", "const": "1.0" },
+        "type": { "type": "string", "const": "task.ack" },
+        "seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "idempotency_key": { "type": "string", "minLength": 1 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "task_id": { "type": "string", "minLength": 1 },
+        "attempt_no": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "fencing_token": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "node_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "TaskEventEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "type",
+        "seq",
+        "idempotency_key",
+        "timestamp",
+        "task_id",
+        "attempt_no",
+        "lease_epoch",
+        "fencing_token",
+        "event_kind",
+        "message"
+      ],
+      "properties": {
+        "protocol_version": { "type": "string", "const": "1.0" },
+        "type": { "type": "string", "const": "task.event" },
+        "seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "idempotency_key": { "type": "string", "minLength": 1 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "task_id": { "type": "string", "minLength": 1 },
+        "attempt_no": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "fencing_token": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "event_kind": {
+          "type": "string",
+          "enum": ["progress", "log_chunk", "verification_step"]
+        },
+        "message": { "type": "string" },
+        "stream": { "type": "string", "enum": ["stdout", "stderr"] },
+        "command": { "type": "string", "minLength": 1 },
+        "exit_code": { "type": "integer", "minimum": 0, "maximum": 255 }
+      }
+    },
+    "TaskResultEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "type",
+        "seq",
+        "idempotency_key",
+        "timestamp",
+        "task_id",
+        "attempt_no",
+        "lease_epoch",
+        "fencing_token",
+        "status",
+        "exit_code",
+        "cost_micro_usd"
+      ],
+      "properties": {
+        "protocol_version": { "type": "string", "const": "1.0" },
+        "type": { "type": "string", "const": "task.result" },
+        "seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "idempotency_key": { "type": "string", "minLength": 1 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "task_id": { "type": "string", "minLength": 1 },
+        "attempt_no": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "fencing_token": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "status": { "type": "string", "enum": ["succeeded", "failed"] },
+        "exit_code": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "cost_micro_usd": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "attempt_branch": { "type": "string", "minLength": 1 },
+        "commit_sha": { "type": "string", "minLength": 1 },
+        "error_summary": { "type": "string" },
+        "verification_passed": { "type": "boolean" }
+      }
+    },
+    "TaskCancelEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "type",
+        "seq",
+        "idempotency_key",
+        "timestamp",
+        "task_id",
+        "lease_epoch",
+        "reason"
+      ],
+      "properties": {
+        "protocol_version": { "type": "string", "const": "1.0" },
+        "type": { "type": "string", "const": "task.cancel" },
+        "seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "idempotency_key": { "type": "string", "minLength": 1 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "task_id": { "type": "string", "minLength": 1 },
+        "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    },
+    "RunnerHeartbeatEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "type",
+        "seq",
+        "idempotency_key",
+        "timestamp",
+        "node_id",
+        "lease_epoch",
+        "active_task_ids"
+      ],
+      "properties": {
+        "protocol_version": { "type": "string", "const": "1.0" },
+        "type": { "type": "string", "const": "runner.heartbeat" },
+        "seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "idempotency_key": { "type": "string", "minLength": 1 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "node_id": { "type": "string", "minLength": 1 },
+        "lease_epoch": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "active_task_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

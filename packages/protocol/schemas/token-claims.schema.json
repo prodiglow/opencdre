@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opencdre.dev/schemas/token-claims.schema.json",
+  "title": "TaskTokenClaims",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "org_id",
+    "squad_id",
+    "budget_key",
+    "max_budget_micro_usd",
+    "allowed_models",
+    "exp"
+  ],
+  "properties": {
+    "iss": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sub": {
+      "type": "string",
+      "minLength": 1
+    },
+    "aud": {
+      "type": "string",
+      "minLength": 1
+    },
+    "jti": {
+      "type": "string",
+      "minLength": 1
+    },
+    "iat": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "nbf": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "exp": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "org_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "squad_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "budget_key": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(task|squad_ops):[A-Za-z0-9_.:-]+$"
+    },
+    "purpose": {
+      "type": "string",
+      "enum": ["phase1_plan", "phase2_execute", "squad_ops", "embeddings"]
+    },
+    "attempt_no": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "lease_epoch": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "max_budget_micro_usd": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "allowed_models": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "allowed_tiers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "enum": ["frontier", "balanced", "fast_bulk", "embeddings"]
+      }
+    }
+  }
+}

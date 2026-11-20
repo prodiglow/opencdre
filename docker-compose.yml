@@ -1,0 +1,200 @@
+services:
+  postgres:
+    image: pgvector/pgvector:0.8-pg16
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-opencdre}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_DB: ${POSTGRES_DB:-opencdre}
+      OPENCDRE_APP_DB_PASSWORD: ${OPENCDRE_APP_DB_PASSWORD:-}
+      OPENCDRE_PROXY_DB_PASSWORD: ${OPENCDRE_PROXY_DB_PASSWORD:-}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/00-init-roles.sh:/docker-entrypoint-initdb.d/00-init-roles.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-opencdre} -d $${POSTGRES_DB:-opencdre}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - opencdre-internal
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    ports:
+      - "127.0.0.1:9000:9000"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks:
+      - opencdre-internal
+
+  egress-proxy:
+    image: ubuntu/squid:latest
+    restart: unless-stopped
+    volumes:
+      - ./docker/egress-proxy/squid.conf:/etc/squid/squid.conf:ro
+    networks:
+      - opencdre-internal
+      - opencdre-sandbox-egress
+
+  token-proxy:
+    image: node:22-bookworm-slim
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "apps/token-proxy/dist/index.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://opencdre_proxy:${OPENCDRE_PROXY_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-opencdre}
+      TASK_TOKEN_PUBLIC_KEY_PEM: ${TASK_TOKEN_PUBLIC_KEY_PEM:-}
+      VAULT_MASTER_KEYRING: ${VAULT_MASTER_KEYRING:-}
+    volumes:
+      - .:/app:ro
+    networks:
+      - opencdre-internal
+      - opencdre-sandbox-egress
+
+  sandbox-broker:
+    image: node:22-bookworm-slim
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "apps/sandbox-broker/dist/index.js"]
+    depends_on:
+      - egress-proxy
+      - token-proxy
+    environment:
+      PORT: "8090"
+      SANDBOX_BROKER_SECRET: ${SANDBOX_BROKER_SECRET:-}
+      DOCKER_HOST: unix:///var/run/docker.sock
+      SANDBOX_IMAGE: opencdre-sandbox:latest
+      SANDBOX_NETWORK: opencdre-sandbox-egress
+      TOKEN_PROXY_URL: http://token-proxy:8080
+      EGRESS_PROXY_URL: http://egress-proxy:3128
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - .:/app:ro
+    networks:
+      - opencdre-internal
+
+  control-plane:
+    image: node:22-bookworm-slim
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "apps/control-plane/dist/index.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    environment:
+      PORT: "3000"
+      DATABASE_URL: postgres://opencdre_app:${OPENCDRE_APP_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-opencdre}
+      TASK_TOKEN_PRIVATE_KEY_PEM: ${TASK_TOKEN_PRIVATE_KEY_PEM:-}
+      GOOGLE_CHAT_SA_JSON: ${GOOGLE_CHAT_SA_JSON:-}
+      GOOGLE_CHAT_AUTH_MODE: ${GOOGLE_CHAT_AUTH_MODE:-workspace_addon}
+      GOOGLE_CHAT_AUDIENCE: ${GOOGLE_CHAT_AUDIENCE:-}
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-opencdre-artifacts}
+      S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-}
+      S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-}
+    volumes:
+      - .:/app:ro
+    networks:
+      - opencdre-internal
+
+  worker:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM node:22-bookworm-slim
+        RUN apt-get update \
+          && apt-get install -y --no-install-recommends git ca-certificates \
+          && rm -rf /var/lib/apt/lists/*
+        WORKDIR /app
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "apps/worker/dist/index.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      token-proxy:
+        condition: service_started
+      sandbox-broker:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://opencdre_app:${OPENCDRE_APP_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-opencdre}
+      TASK_TOKEN_PRIVATE_KEY_PEM: ${TASK_TOKEN_PRIVATE_KEY_PEM:-}
+      GOOGLE_CHAT_SA_JSON: ${GOOGLE_CHAT_SA_JSON:-}
+      SANDBOX_BROKER_URL: http://sandbox-broker:8090
+      SANDBOX_BROKER_SECRET: ${SANDBOX_BROKER_SECRET:-}
+      TOKEN_PROXY_URL: http://token-proxy:8080
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_PRIVATE_KEY_PEM: ${GITHUB_APP_PRIVATE_KEY_PEM:-}
+      GITHUB_APP_INSTALLATION_ID: ${GITHUB_APP_INSTALLATION_ID:-}
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-opencdre-artifacts}
+      S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-}
+      S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-}
+    volumes:
+      - .:/app:ro
+    networks:
+      - opencdre-internal
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      - control-plane
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      OPENCDRE_PUBLIC_HOST: ${OPENCDRE_PUBLIC_HOST:-localhost}
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    networks:
+      - opencdre-internal
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["cloudflared"]
+    restart: unless-stopped
+    depends_on:
+      - control-plane
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: tunnel --no-autoupdate run
+    networks:
+      - opencdre-internal
+
+networks:
+  opencdre-internal:
+    name: opencdre-internal
+    driver: bridge
+  opencdre-sandbox-egress:
+    name: opencdre-sandbox-egress
+    driver: bridge
+    internal: true
+
+volumes:
+  pgdata:
+  miniodata:
+  caddydata:
+  caddyconfig:
