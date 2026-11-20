@@ -404,7 +404,16 @@ describe('@opencdre/control-plane webhooks & artifact proxy', () => {
       'Increase button contrast and keep footer compact',
     ]);
     const submitBody = (await submitRes1.json()) as Record<string, any>;
-    expect(submitBody['renderActions']?.['hostAppAction']?.['chatAction']?.['actionStatus']?.['statusCode']).toBe('OK');
+    expect(submitBody).toEqual({
+      renderActions: {
+        action: {
+          navigations: [{ endNavigation: 'CLOSE_DIALOG' }],
+          notification: {
+            text: 'Revision feedback received. Queuing updated attempt.',
+          },
+        },
+      },
+    });
 
     // Test legacy_chat_app mode dialog envelope
     const legacy = await setupApp('legacy_chat_app');
@@ -641,7 +650,7 @@ describe('@opencdre/control-plane webhooks & artifact proxy', () => {
     );
     expect(expiredRes.status).toBe(401);
 
-    // Empty revision feedback returns INVALID_ARGUMENT without enqueueing
+    // Empty revision feedback returns notification without enqueueing or closing dialog
     const jwt = await signGoogleAddonJwt(privateKey, kid);
     const emptySubmitRes = await app.request('/webhooks/google-chat', {
       method: 'POST',
@@ -666,9 +675,15 @@ describe('@opencdre/control-plane webhooks & artifact proxy', () => {
     });
     expect(emptySubmitRes.status).toBe(200);
     const emptyBody = (await emptySubmitRes.json()) as Record<string, any>;
-    expect(emptyBody['renderActions']?.['hostAppAction']?.['chatAction']?.['actionStatus']?.['statusCode']).toBe(
-      'INVALID_ARGUMENT',
-    );
+    expect(emptyBody).toEqual({
+      renderActions: {
+        action: {
+          notification: {
+            text: 'Revision feedback cannot be empty.',
+          },
+        },
+      },
+    });
     expect(boss.sentJobs).toHaveLength(0);
   });
 });

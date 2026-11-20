@@ -397,12 +397,24 @@ describe('@opencdre/channels Google Chat adapter', () => {
     });
 
     const addonSubmit = buildRevisionDialogSubmitResponse('workspace_addon', { ok: true });
-    expect(addonSubmit).toMatchObject({
+    expect(addonSubmit).toEqual({
       renderActions: {
-        action: { navigations: [{ popToRoot: true }] },
-        hostAppAction: {
-          chatAction: {
-            actionStatus: { statusCode: 'OK' },
+        action: {
+          navigations: [{ endNavigation: 'CLOSE_DIALOG' }],
+          notification: {
+            text: 'Revision feedback received. Queuing updated attempt.',
+          },
+        },
+      },
+    });
+    expect(addonSubmit).not.toHaveProperty('renderActions.hostAppAction');
+
+    const addonSubmitInvalid = buildRevisionDialogSubmitResponse('workspace_addon', { ok: false });
+    expect(addonSubmitInvalid).toEqual({
+      renderActions: {
+        action: {
+          notification: {
+            text: 'Revision feedback cannot be empty.',
           },
         },
       },

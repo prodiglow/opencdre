@@ -416,17 +416,9 @@ export function buildRevisionDialogSubmitResponse(
   return {
     renderActions: {
       action: {
-        ...(outcome.ok ? { navigations: [{ popToRoot: true }] } : {}),
+        ...(outcome.ok ? { navigations: [{ endNavigation: 'CLOSE_DIALOG' }] } : {}),
         notification: {
           text: userFacingMessage,
-        },
-      },
-      hostAppAction: {
-        chatAction: {
-          actionStatus: {
-            statusCode,
-            userFacingMessage,
-          },
         },
       },
     },
