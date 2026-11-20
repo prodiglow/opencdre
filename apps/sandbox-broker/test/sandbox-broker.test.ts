@@ -17,7 +17,14 @@ import {
 async function buildTarBuffer(
   entries: Array<{
     name: string;
-    type?: 'file' | 'symlink' | 'link' | 'directory';
+    type?:
+      | 'file'
+      | 'symlink'
+      | 'link'
+      | 'directory'
+      | 'character-device'
+      | 'block-device'
+      | 'fifo';
     content?: string | Buffer;
     linkname?: string;
     uid?: number;
@@ -386,5 +393,55 @@ describe('@opencdre/sandbox-broker Security & Container Lifecycle', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  it('Important #3: allows intra-repo relative symlinks while rejecting escaping symlinks, hostile hardlinks, and exotic tar entries', async () => {
+    // 1. Benign intra-repo relative symlink and intra-repo hardlink are ACCEPTED
+    const benignSymlinkTar = await buildTarBuffer([
+      { name: 'tsconfig.base.json', content: '{}\n' },
+      { name: 'packages/app/tsconfig.json', type: 'symlink', linkname: '../../tsconfig.base.json' },
+      { name: 'packages/app/tsconfig.hardlink.json', type: 'link', linkname: 'tsconfig.base.json' },
+    ]);
+    const normalized = await normalizeWorkspaceTar(benignSymlinkTar);
+    expect(normalized.length).toBeGreaterThan(0);
+
+    // 2. Escaping relative symlink is REJECTED (422 INVALID_WORKSPACE_TAR)
+    const escapingSymlinkTar = await buildTarBuffer([
+      { name: 'packages/app/leak', type: 'symlink', linkname: '../../../etc/passwd' },
+    ]);
+    await expect(normalizeWorkspaceTar(escapingSymlinkTar)).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'INVALID_WORKSPACE_TAR',
+    });
+
+    // 3. Hostile hardlinks (relative traversal & absolute) are REJECTED (422 INVALID_WORKSPACE_TAR)
+    const escapingHardlinkTar = await buildTarBuffer([
+      { name: 'leak-hardlink', type: 'link', linkname: '../../../etc/passwd' },
+    ]);
+    await expect(normalizeWorkspaceTar(escapingHardlinkTar)).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'INVALID_WORKSPACE_TAR',
+    });
+
+    const absHardlinkTar = await buildTarBuffer([
+      { name: 'abs-hardlink', type: 'link', linkname: '/etc/passwd' },
+    ]);
+    await expect(normalizeWorkspaceTar(absHardlinkTar)).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'INVALID_WORKSPACE_TAR',
+    });
+
+    // 4. Exotic entry types (character-device, fifo) are REJECTED (422 INVALID_WORKSPACE_TAR)
+    const charDevTar = await buildTarBuffer([{ name: 'dev-null', type: 'character-device' }]);
+    await expect(normalizeWorkspaceTar(charDevTar)).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'INVALID_WORKSPACE_TAR',
+    });
+
+    const fifoTar = await buildTarBuffer([{ name: 'named-pipe', type: 'fifo' }]);
+    await expect(normalizeWorkspaceTar(fifoTar)).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'INVALID_WORKSPACE_TAR',
+    });
   });
 });

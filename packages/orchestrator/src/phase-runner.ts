@@ -454,6 +454,33 @@ function buildContextPackEmbeddingOptions(
   };
 }
 
+async function assembleWebDevContextPack(
+  deps: OrchestratorDeps,
+  scopeCtx: ScopeContext,
+  query: string,
+) {
+  const embeddingOptions = buildContextPackEmbeddingOptions(deps, scopeCtx);
+  if (!embeddingOptions) {
+    return await assembleContextPack(deps.appPool, scopeCtx, {
+      purpose: 'web-dev',
+      query,
+    });
+  }
+  try {
+    return await assembleContextPack(deps.appPool, scopeCtx, {
+      purpose: 'web-dev',
+      query,
+      embeddingOptions,
+    });
+  } catch (err) {
+    deps.onError?.(err, `assembleWebDevContextPack(${scopeCtx.orgId}) embedding fallback`);
+    return await assembleContextPack(deps.appPool, scopeCtx, {
+      purpose: 'web-dev',
+      query,
+    });
+  }
+}
+
 /**
  * Phase 1 (`task.phase1.plan`): assembles an RLS-enforced Context Pack (`purpose: 'web-dev'`),
  * mints a short-TTL Ed25519 task token, requests a structured `TaskPlan` from `apps/token-proxy`,
@@ -474,6 +501,7 @@ export async function runTaskPhase1Plan(
     !task ||
     task.currentLeaseEpoch !== job.leaseEpoch ||
     task.status === 'cancelled' ||
+    task.status === 'completing' ||
     task.status === 'completed'
   ) {
     return null;
@@ -499,21 +527,15 @@ export async function runTaskPhase1Plan(
   }
 
   const attemptNo = job.attemptNo ?? 1;
-  const contextPack = await assembleContextPack(deps.appPool, scopeCtx, {
-    purpose: 'web-dev',
-    query: task.prompt,
-    embeddingOptions: buildContextPackEmbeddingOptions(deps, scopeCtx),
-  });
+  const contextPack = await assembleWebDevContextPack(deps, scopeCtx, task.prompt);
 
   const allowedModels =
     skillManifest?.allowed_models && skillManifest.allowed_models.length > 0
       ? skillManifest.allowed_models
       : ['balanced', 'frontier', 'fast_bulk'];
   const plannerModel =
-    deps.plannerModel ?? skillManifest?.default_model_tier ?? allowedModels[0] ?? 'balanced';
-  const tokenAllowedModels = allowedModels.includes(plannerModel)
-    ? allowedModels
-    : [...allowedModels, plannerModel];
+    deps.plannerModel ?? allowedModels[0] ?? skillManifest?.default_model_tier ?? 'balanced';
+  const tokenAllowedModels = allowedModels.length > 0 ? allowedModels : [plannerModel];
 
   const maxBudgetMicroUsd =
     task.maxBudgetMicroUsd > 0
@@ -659,6 +681,7 @@ export async function runTaskPhase2Execute(
     if (
       currentEpoch !== job.leaseEpoch ||
       row.status === 'cancelled' ||
+      row.status === 'completing' ||
       row.status === 'completed'
     ) {
       return { kind: 'stale_lease' as const };
@@ -690,6 +713,12 @@ export async function runTaskPhase2Execute(
       return { kind: 'stale_lease' as const };
     }
 
+    const skillManifest = await loadSkillManifestInTx(client, row.skill_name);
+    const effectiveLeaseSeconds = Math.max(
+      leaseSeconds,
+      (skillManifest?.timeout_seconds ?? 0) + 60,
+    );
+
     await client.query(
       `UPDATE task_attempts
        SET status = 'expired',
@@ -713,12 +742,19 @@ export async function runTaskPhase2Execute(
        ) VALUES (
          $1, $2, $3, $4, 'running', $5, now() + ($6::text || ' seconds')::interval, 'mode_b_sandbox'
        )`,
-      [job.orgId, job.squadId, job.taskId, job.attemptNo, job.leaseEpoch, String(leaseSeconds)],
+      [
+        job.orgId,
+        job.squadId,
+        job.taskId,
+        job.attemptNo,
+        job.leaseEpoch,
+        String(effectiveLeaseSeconds),
+      ],
     );
 
-    const skillManifest = await loadSkillManifestInTx(client, row.skill_name);
     return {
       kind: 'acquired' as const,
+      effectiveLeaseSeconds,
       task: {
         id: String(row.id),
         skillName: row.skill_name,
@@ -775,11 +811,7 @@ export async function runTaskPhase2Execute(
   let capturedLogKey: string | undefined;
 
   try {
-    const contextPack = await assembleContextPack(deps.appPool, scopeCtx, {
-      purpose: 'web-dev',
-      query: task.prompt,
-      embeddingOptions: buildContextPackEmbeddingOptions(deps, scopeCtx),
-    });
+    const contextPack = await assembleWebDevContextPack(deps, scopeCtx, task.prompt);
 
     const allowedModels =
       skillManifest?.allowed_models && skillManifest.allowed_models.length > 0
@@ -789,7 +821,7 @@ export async function runTaskPhase2Execute(
       task.maxBudgetMicroUsd > 0
         ? task.maxBudgetMicroUsd
         : (skillManifest?.max_budget_micro_usd ?? deps.defaultMaxBudgetMicroUsd ?? 2_000_000);
-    const timeoutSeconds = skillManifest?.timeout_seconds ?? leaseSeconds;
+    const timeoutSeconds = skillManifest?.timeout_seconds ?? acquired.effectiveLeaseSeconds;
 
     const nowSec = Math.floor(Date.now() / 1000);
     const claims: TaskTokenClaims = {
@@ -804,7 +836,7 @@ export async function runTaskPhase2Execute(
       allowed_models: allowedModels,
       allowed_tiers: ['frontier', 'balanced', 'fast_bulk'],
       iat: nowSec,
-      exp: nowSec + Math.max(leaseSeconds, timeoutSeconds) + 60,
+      exp: nowSec + Math.max(acquired.effectiveLeaseSeconds, timeoutSeconds + 60),
     };
     const taskToken = await signTaskToken(deps.taskTokenPrivateKeyPem, claims);
 
@@ -815,10 +847,9 @@ export async function runTaskPhase2Execute(
       baseBranch: task.baseBranch,
     });
 
-    const verificationCommands =
-      task.plan?.verification_commands && task.plan.verification_commands.length > 0
-        ? task.plan.verification_commands
-        : (skillManifest?.verification_gates ?? []);
+    const verificationCommands = skillManifest
+      ? skillManifest.verification_gates
+      : (task.plan?.verification_commands ?? []);
 
     const sandboxResult = await runSandboxedWebDev(
       deps.sandboxBroker,
@@ -1026,7 +1057,12 @@ export async function runTaskPhase3Publish(
   if (!task) {
     return { status: 'not_found' };
   }
-  if (task.currentLeaseEpoch !== job.leaseEpoch || task.status === 'cancelled') {
+  if (
+    task.currentLeaseEpoch !== job.leaseEpoch ||
+    task.status === 'cancelled' ||
+    task.status === 'completing' ||
+    task.status === 'completed'
+  ) {
     return { status: 'stale_lease' };
   }
   if (!task.repo) {
@@ -1068,7 +1104,7 @@ export async function runTaskPhase3Publish(
            updated_at = now()
        WHERE id = $1
          AND current_lease_epoch = $2
-         AND status <> 'cancelled'
+         AND status NOT IN ('cancelled', 'completing', 'completed')
        RETURNING id`,
       [job.taskId, job.leaseEpoch],
     );

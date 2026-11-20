@@ -3,7 +3,12 @@ import { createTestDb, type TestDb } from '@opencdre/db/testing';
 import { QUEUE_NAMES, type OrchestratorDeps, type QueueCreateOptions } from '@opencdre/orchestrator';
 import type { S3ClientLike, SandboxBrokerClient } from '@opencdre/sandbox';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createWorkerRuntime, type WorkerBossLike, type WorkerJob } from '../src/index.js';
+import {
+  buildWorkerConfig,
+  createWorkerRuntime,
+  type WorkerBossLike,
+  type WorkerJob,
+} from '../src/index.js';
 
 class FakeWorkerBoss implements WorkerBossLike {
   readonly createdQueues: Array<{ name: string; options?: QueueCreateOptions }> = [];
@@ -218,5 +223,25 @@ describe('@opencdre/worker runtime', () => {
     });
 
     await runtime.stop();
+  });
+
+  it('Important #7: buildWorkerConfig defaults enableEmbeddings to true and respects OPENCDRE_ENABLE_EMBEDDINGS=false', () => {
+    const baseEnv = {
+      DATABASE_URL: 'postgres://opencdre_app:pw@postgres:5432/opencdre',
+      TASK_TOKEN_PRIVATE_KEY_PEM: '-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----',
+      SANDBOX_BROKER_SECRET: 'broker-secret',
+    };
+
+    const defaultCfg = buildWorkerConfig(baseEnv);
+    expect(defaultCfg.enableEmbeddings).toBe(true);
+    expect(defaultCfg.embeddingModel).toBeUndefined();
+
+    const disabledCfg = buildWorkerConfig({
+      ...baseEnv,
+      OPENCDRE_ENABLE_EMBEDDINGS: 'false',
+      OPENCDRE_EMBEDDING_MODEL: 'text-embedding-3-large',
+    });
+    expect(disabledCfg.enableEmbeddings).toBe(false);
+    expect(disabledCfg.embeddingModel).toBe('text-embedding-3-large');
   });
 });

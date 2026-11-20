@@ -11,6 +11,7 @@
     "build": "pnpm -r --workspace-concurrency=1 build",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
+    "db:migrate": "node apps/admin-cli/dist/index.js db migrate",
     "docker:build:sandbox": "docker build -t opencdre-sandbox:latest docker/sandbox"
   },
   "devDependencies": {

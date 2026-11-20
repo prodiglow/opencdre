@@ -1776,4 +1776,100 @@ describe('@opencdre/token-proxy', () => {
       total_tokens: 120,
     });
   });
+
+  it('Important #5: resolves openrouter wildcard balanced key to openai/gpt-4o and blocks wildcard tier escalation onto disallowed models', async () => {
+    const db = await setupProxyDb();
+    const { privateKeyPem, publicKeyPem } = makeEd25519Pair();
+    const { activeKeyId, keyring } = makeKeyring();
+
+    const orgId = randomUUID();
+    const squadId = randomUUID();
+    const taskId = randomUUID();
+    const budgetKey = `task:${taskId}`;
+
+    const observedModels: string[] = [];
+    const upstream = await startNodeServer(async (req, res) => {
+      const body = JSON.parse(await readNodeRequestBody(req)) as { model: string };
+      observedModels.push(body.model);
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/json');
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl-or',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        }),
+      );
+    });
+    cleanups.push(() => upstream.close());
+
+    await seedProviderKey(db, keyring, activeKeyId, {
+      orgId,
+      provider: 'openrouter',
+      tier: 'balanced',
+      model: null,
+      baseUrl: upstream.url,
+      apiKey: 'sk-or-wildcard-balanced',
+    });
+    await seedProviderKey(db, keyring, activeKeyId, {
+      orgId,
+      provider: 'openrouter',
+      tier: 'frontier',
+      model: null,
+      baseUrl: upstream.url,
+      apiKey: 'sk-or-wildcard-frontier',
+    });
+
+    const app = createTokenProxyApp({
+      proxyPool: db.proxyPool,
+      taskTokenPublicKeyPem: publicKeyPem,
+      vaultMasterKeyring: keyring,
+    });
+
+    // 1. Wildcard openrouter balanced key resolves to 'openai/gpt-4o'
+    const balancedToken = await signTaskToken(privateKeyPem, {
+      org_id: orgId,
+      squad_id: squadId,
+      task_id: taskId,
+      budget_key: budgetKey,
+      max_budget_micro_usd: 500_000,
+      allowed_models: ['balanced'],
+      allowed_tiers: ['balanced', 'frontier'],
+      exp: Math.floor(Date.now() / 1000) + 300,
+    });
+
+    const okRes = await app.request('http://proxy.local/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${balancedToken}`,
+      },
+      body: JSON.stringify({
+        model: 'balanced',
+        max_tokens: 32,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(observedModels).toEqual(['openai/gpt-4o']);
+
+    // 2. Trying to escalate onto wildcard 'frontier' key via x-opencdre-tier: frontier when token only allows 'balanced' is rejected
+    const escalatedRes = await app.request('http://proxy.local/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${balancedToken}`,
+        'x-opencdre-tier': 'frontier',
+      },
+      body: JSON.stringify({
+        model: 'balanced',
+        max_tokens: 32,
+        messages: [{ role: 'user', content: 'escalate to frontier' }],
+      }),
+    });
+    expect(escalatedRes.status).toBe(503);
+    expect(observedModels).toEqual(['openai/gpt-4o']);
+  });
 });

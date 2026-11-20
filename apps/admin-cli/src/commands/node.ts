@@ -92,10 +92,12 @@ export async function nodeMintToken(
 ): Promise<MintNodeTokenResult> {
   const orgId = assertUuid(input.orgId, '--org');
   const trustTier = assertEnum(input.trustTier, ALLOWED_TRUST_TIERS, '--trust-tier');
-  if (input.allowedSquadIds.length === 0) {
+  const allowedSquadIds = Array.from(
+    new Set(input.allowedSquadIds.map((id) => assertUuid(id, '--squad'))),
+  );
+  if (allowedSquadIds.length === 0) {
     throw new AdminCliUsageError('At least one squad ID is required');
   }
-  const allowedSquadIds = input.allowedSquadIds.map((id) => assertUuid(id, '--squad'));
 
   await assertOrgExists(deps.adminPool, orgId);
   const ownerUserId = await resolveUserIdInOrg(deps.adminPool, orgId, input.owner);
@@ -191,9 +193,24 @@ export async function nodeApprove(
     ? assertEnum(input.authMode, ALLOWED_AUTH_MODES, '--auth-mode')
     : null;
   const enrolledRepos = input.enrolledRepos ?? null;
-  const allowedSquadIds = input.allowedSquadIds
-    ? input.allowedSquadIds.map((id) => assertUuid(id, '--squad'))
-    : null;
+  let allowedSquadIds: string[] | null = null;
+  if (input.allowedSquadIds !== undefined) {
+    allowedSquadIds = Array.from(
+      new Set(input.allowedSquadIds.map((id) => assertUuid(id, '--squad'))),
+    );
+    if (allowedSquadIds.length === 0) {
+      throw new AdminCliUsageError('At least one squad ID must be provided when specifying --squads');
+    }
+    const squadCheck = await deps.adminPool.query<{ id: string }>(
+      'SELECT id FROM squads WHERE org_id = $1 AND id = ANY($2::uuid[])',
+      [orgId, allowedSquadIds],
+    );
+    if (squadCheck.rows.length !== allowedSquadIds.length) {
+      throw new AdminCliNotFoundError(
+        'One or more squad IDs were not found in the target organization',
+      );
+    }
+  }
 
   const res = await deps.adminPool.query<RawNodeRow>(
     `UPDATE runner_nodes

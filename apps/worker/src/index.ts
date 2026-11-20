@@ -41,10 +41,12 @@ function createS3ClientFromEnv(): S3ClientLike {
   }) as unknown as S3ClientLike;
 }
 
-function resolveGitHubAppFromEnv(): GitHubAppConfig | undefined {
-  const appId = process.env['GITHUB_APP_ID']?.trim();
-  const privateKeyPem = process.env['GITHUB_APP_PRIVATE_KEY_PEM']?.trim();
-  const installationId = process.env['GITHUB_APP_INSTALLATION_ID']?.trim();
+function resolveGitHubAppFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): GitHubAppConfig | undefined {
+  const appId = env['GITHUB_APP_ID']?.trim();
+  const privateKeyPem = env['GITHUB_APP_PRIVATE_KEY_PEM']?.trim();
+  const installationId = env['GITHUB_APP_INSTALLATION_ID']?.trim();
 
   if (!appId && !privateKeyPem && !installationId) {
     return undefined;
@@ -61,6 +63,60 @@ function resolveGitHubAppFromEnv(): GitHubAppConfig | undefined {
   };
 }
 
+export interface WorkerConfig {
+  databaseUrl: string;
+  taskTokenPrivateKeyPem: string;
+  sandboxBrokerSecret: string;
+  sandboxBrokerUrl: string;
+  tokenProxyUrl: string;
+  logBucket: string;
+  googleChatSaJson?: string;
+  githubApp?: GitHubAppConfig;
+  enableEmbeddings: boolean;
+  embeddingModel?: string;
+}
+
+export function buildWorkerConfig(
+  env: Record<string, string | undefined> = process.env,
+): WorkerConfig {
+  const databaseUrl = env['DATABASE_URL']?.trim();
+  if (!databaseUrl) {
+    throw new Error('DATABASE_URL environment variable is required');
+  }
+
+  const rawPrivateKey = env['TASK_TOKEN_PRIVATE_KEY_PEM']?.trim();
+  if (!rawPrivateKey) {
+    throw new Error('TASK_TOKEN_PRIVATE_KEY_PEM environment variable is required');
+  }
+  const taskTokenPrivateKeyPem = normalizePem(rawPrivateKey);
+
+  const sandboxBrokerSecret = env['SANDBOX_BROKER_SECRET']?.trim();
+  if (!sandboxBrokerSecret) {
+    throw new Error('SANDBOX_BROKER_SECRET environment variable is required');
+  }
+
+  const sandboxBrokerUrl = env['SANDBOX_BROKER_URL']?.trim() || 'http://sandbox-broker:8090';
+  const tokenProxyUrl = env['TOKEN_PROXY_URL']?.trim() || 'http://token-proxy:8080';
+  const logBucket = env['S3_BUCKET']?.trim() || 'opencdre-artifacts';
+  const googleChatSaJson = env['GOOGLE_CHAT_SA_JSON']?.trim() || undefined;
+  const githubApp = resolveGitHubAppFromEnv(env);
+  const enableEmbeddings = env['OPENCDRE_ENABLE_EMBEDDINGS']?.trim().toLowerCase() !== 'false';
+  const embeddingModel = env['OPENCDRE_EMBEDDING_MODEL']?.trim() || undefined;
+
+  return {
+    databaseUrl,
+    taskTokenPrivateKeyPem,
+    sandboxBrokerSecret,
+    sandboxBrokerUrl,
+    tokenProxyUrl,
+    logBucket,
+    ...(googleChatSaJson ? { googleChatSaJson } : {}),
+    ...(githubApp ? { githubApp } : {}),
+    enableEmbeddings,
+    ...(embeddingModel ? { embeddingModel } : {}),
+  };
+}
+
 function isMainEntrypoint(): boolean {
   const argv1 = process.argv[1];
   if (!argv1) {
@@ -74,45 +130,26 @@ function isMainEntrypoint(): boolean {
 }
 
 async function startStandaloneWorker(): Promise<void> {
-  const databaseUrl = process.env['DATABASE_URL']?.trim();
-  if (!databaseUrl) {
-    throw new Error('DATABASE_URL environment variable is required');
-  }
+  const config = buildWorkerConfig(process.env);
 
-  const rawPrivateKey = process.env['TASK_TOKEN_PRIVATE_KEY_PEM']?.trim();
-  if (!rawPrivateKey) {
-    throw new Error('TASK_TOKEN_PRIVATE_KEY_PEM environment variable is required');
-  }
-  const taskTokenPrivateKeyPem = normalizePem(rawPrivateKey);
-
-  const sandboxBrokerSecret = process.env['SANDBOX_BROKER_SECRET']?.trim();
-  if (!sandboxBrokerSecret) {
-    throw new Error('SANDBOX_BROKER_SECRET environment variable is required');
-  }
-  const sandboxBrokerUrl = process.env['SANDBOX_BROKER_URL']?.trim() || 'http://sandbox-broker:8090';
-  const tokenProxyUrl = process.env['TOKEN_PROXY_URL']?.trim() || 'http://token-proxy:8080';
-  const logBucket = process.env['S3_BUCKET']?.trim() || 'opencdre-artifacts';
-
-  const { appPool } = createPools({ appUrl: databaseUrl });
+  const { appPool } = createPools({ appUrl: config.databaseUrl });
   if (!appPool) {
     throw new Error('Failed to initialize Worker Postgres pool');
   }
 
-  const googleChatSaJson = process.env['GOOGLE_CHAT_SA_JSON']?.trim();
-  const channels: OrchestratorDeps['channels'] = googleChatSaJson
-    ? { google_chat: createGoogleChatAdapter({ serviceAccountJson: googleChatSaJson }) }
+  const channels: OrchestratorDeps['channels'] = config.googleChatSaJson
+    ? { google_chat: createGoogleChatAdapter({ serviceAccountJson: config.googleChatSaJson }) }
     : {};
 
-  const githubApp = resolveGitHubAppFromEnv();
   const s3 = createS3ClientFromEnv();
   const sandboxBroker = createSandboxBrokerClient({
-    baseUrl: sandboxBrokerUrl,
-    secret: sandboxBrokerSecret,
-    defaultLogBucket: logBucket,
+    baseUrl: config.sandboxBrokerUrl,
+    secret: config.sandboxBrokerSecret,
+    defaultLogBucket: config.logBucket,
   });
 
   const boss = new PgBoss({
-    connectionString: databaseUrl,
+    connectionString: config.databaseUrl,
     schema: 'pgboss',
   });
   boss.on('error', (err) => {
@@ -125,12 +162,14 @@ async function startStandaloneWorker(): Promise<void> {
     appPool,
     boss,
     channels,
-    taskTokenPrivateKeyPem,
-    tokenProxyUrl,
+    taskTokenPrivateKeyPem: config.taskTokenPrivateKeyPem,
+    tokenProxyUrl: config.tokenProxyUrl,
     sandboxBroker,
     s3,
-    logBucket,
-    ...(githubApp ? { githubApp } : {}),
+    logBucket: config.logBucket,
+    enableEmbeddings: config.enableEmbeddings,
+    ...(config.embeddingModel ? { embeddingModel: config.embeddingModel } : {}),
+    ...(config.githubApp ? { githubApp: config.githubApp } : {}),
     onError: (err, context) => {
       console.error(`[worker] orchestrator error (${context}):`, err);
     },

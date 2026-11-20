@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import {
   buildSandboxContainerConfig,
@@ -179,9 +180,23 @@ function demuxDockerStream(
   });
 }
 
+const ALLOWED_WORKSPACE_TAR_TYPES = new Set([
+  'file',
+  'contiguous-file',
+  'directory',
+  'symlink',
+  'link',
+]);
+
 function assertSafeArchiveEntryName(name: string): string {
+  if (!name || name.includes('\0')) {
+    throw new InvalidBundleArchiveError(
+      'INVALID_WORKSPACE_TAR',
+      'Archive entry name must be non-empty and must not contain null bytes',
+    );
+  }
   const normalized = name.replace(/\\/g, '/');
-  if (normalized.startsWith('/')) {
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) {
     throw new InvalidBundleArchiveError(
       'INVALID_WORKSPACE_TAR',
       `Archive entry must not be absolute: ${name}`,
@@ -239,12 +254,60 @@ export async function normalizeWorkspaceTar(inputTar: Buffer): Promise<Buffer> {
     extract.on('entry', (header, entryStream, next) => {
       try {
         const safeName = assertSafeArchiveEntryName(header.name);
-        if (header.type === 'symlink' && header.linkname) {
-          const linkTarget = header.linkname.replace(/\\/g, '/');
-          if (linkTarget.startsWith('/') || linkTarget.split('/').includes('..')) {
+        if (!header.type || !ALLOWED_WORKSPACE_TAR_TYPES.has(header.type)) {
+          throw new InvalidBundleArchiveError(
+            'INVALID_WORKSPACE_TAR',
+            `Unsupported workspace tar entry type "${String(header.type)}" for ${safeName}`,
+          );
+        }
+
+        if (header.type === 'symlink') {
+          const rawLink = header.linkname;
+          if (typeof rawLink !== 'string' || rawLink.length === 0 || rawLink.includes('\0')) {
             throw new InvalidBundleArchiveError(
               'INVALID_WORKSPACE_TAR',
-              `Workspace tar symlink escapes /workspace: ${safeName} -> ${header.linkname}`,
+              `Workspace tar symlink missing valid linkname: ${safeName}`,
+            );
+          }
+          const linkTarget = rawLink.replace(/\\/g, '/');
+          if (linkTarget.startsWith('/') || /^[A-Za-z]:/.test(linkTarget)) {
+            throw new InvalidBundleArchiveError(
+              'INVALID_WORKSPACE_TAR',
+              `Workspace tar symlink escapes /workspace: ${safeName} -> ${rawLink}`,
+            );
+          }
+          const entryParent = path.posix.dirname(safeName.replace(/\/+$/, '') || '.');
+          const resolved = path.posix.resolve('/workspace', entryParent, linkTarget);
+          if (resolved !== '/workspace' && !resolved.startsWith('/workspace/')) {
+            throw new InvalidBundleArchiveError(
+              'INVALID_WORKSPACE_TAR',
+              `Workspace tar symlink escapes /workspace: ${safeName} -> ${rawLink}`,
+            );
+          }
+        } else if (header.type === 'link') {
+          const rawLink = header.linkname;
+          if (typeof rawLink !== 'string' || rawLink.length === 0 || rawLink.includes('\0')) {
+            throw new InvalidBundleArchiveError(
+              'INVALID_WORKSPACE_TAR',
+              `Workspace tar hardlink missing valid linkname: ${safeName}`,
+            );
+          }
+          const linkTarget = rawLink.replace(/\\/g, '/');
+          if (
+            linkTarget.startsWith('/') ||
+            /^[A-Za-z]:/.test(linkTarget) ||
+            linkTarget.split('/').includes('..')
+          ) {
+            throw new InvalidBundleArchiveError(
+              'INVALID_WORKSPACE_TAR',
+              `Workspace tar hardlink escapes /workspace: ${safeName} -> ${rawLink}`,
+            );
+          }
+          const resolved = path.posix.resolve('/workspace', linkTarget);
+          if (!resolved.startsWith('/workspace/')) {
+            throw new InvalidBundleArchiveError(
+              'INVALID_WORKSPACE_TAR',
+              `Workspace tar hardlink escapes /workspace: ${safeName} -> ${rawLink}`,
             );
           }
         }
@@ -262,7 +325,9 @@ export async function normalizeWorkspaceTar(inputTar: Buffer): Promise<Buffer> {
             uname: 'sandbox',
             gname: 'sandbox',
             pax: null,
-            ...(header.type === 'file' ? { size: body.length } : {}),
+            ...(header.type === 'file' || header.type === 'contiguous-file'
+              ? { size: body.length }
+              : {}),
           };
 
           if (header.type === 'file' || header.type === 'contiguous-file') {

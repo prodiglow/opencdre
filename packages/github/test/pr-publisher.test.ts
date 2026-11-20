@@ -515,4 +515,105 @@ describe('@opencdre/github Fenced Publisher & Bundle Inspector', () => {
     const refsAfterReject = await runGit(bareRepoDir, ['for-each-ref', '--format=%(refname)']);
     expect(refsAfterReject.split(/\r?\n/)).toEqual(['refs/heads/main']);
   }, 15_000);
+
+  it('Important #2: promoteAndOpenDraftPr rejects cancelled, completing, or completed tasks with StaleLeaseError', async () => {
+    const { db, taskId, ctx } = await seedTaskDb(1);
+
+    for (const blockedStatus of ['cancelled', 'completing', 'completed'] as const) {
+      await db.adminPool.query('UPDATE tasks SET status = $2 WHERE id = $1', [
+        taskId,
+        blockedStatus,
+      ]);
+
+      const mockGh: GitHubClient = {
+        promoteBranch: vi.fn(async () => {}),
+        findOpenPullRequest: vi.fn(async () => null),
+        createPullRequest: vi.fn(async () => ({
+          prNumber: 1,
+          prUrl: 'https://github.com/acme/webapp/pull/1',
+        })),
+        updatePullRequest: vi.fn(async () => ({
+          prNumber: 1,
+          prUrl: 'https://github.com/acme/webapp/pull/1',
+        })),
+        listStatusesAndDeployments: vi.fn(async () => ({
+          targetUrls: [],
+          deploymentEnvironmentUrls: [],
+        })),
+        getPullRequestNodeId: vi.fn(async () => 'PR_node_1'),
+        markPullRequestReadyForReview: vi.fn(async () => {}),
+      };
+
+      await expect(
+        promoteAndOpenDraftPr(db.appPool, ctx, mockGh, {
+          taskId,
+          leaseEpoch: 1,
+          repo: 'acme/webapp',
+          baseBranch: 'main',
+          attemptBranch: `opencdre/${taskId}/attempt-1`,
+          commitSha: 'a'.repeat(40),
+          title: 'Fix CTA',
+          body: 'PR body',
+        }),
+      ).rejects.toBeInstanceOf(StaleLeaseError);
+      expect(mockGh.promoteBranch).not.toHaveBeenCalled();
+    }
+  }, 15_000);
+
+  it('Important #10: GitHub REST/GraphQL and App auth fetches attach AbortSignal and abort hung requests', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const hangingFetch: typeof fetch = (_input, init) => {
+      signals.push(init?.signal ?? undefined);
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(init.signal?.reason ?? new Error('Aborted')),
+          { once: true },
+        );
+      });
+    };
+
+    const gh = createGitHubClient({
+      token: 'ghs_timeout_test',
+      fetchImpl: hangingFetch,
+      requestTimeoutMs: 25,
+    });
+
+    await expect(
+      gh.promoteBranch({
+        repo: 'acme/webapp',
+        targetBranch: 'opencdre/t1',
+        commitSha: 'a'.repeat(40),
+      }),
+    ).rejects.toThrow();
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+
+    await expect(
+      gh.findOpenPullRequest({
+        repo: 'acme/webapp',
+        headBranch: 'opencdre/t1',
+        baseBranch: 'main',
+      }),
+    ).rejects.toThrow();
+    expect(signals[1]).toBeInstanceOf(AbortSignal);
+
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    });
+    await expect(
+      getPublishToken(
+        {
+          appId: '123456',
+          installationId: '7890',
+          privateKeyPem: privateKey,
+          fetchImpl: hangingFetch,
+          requestTimeoutMs: 25,
+        },
+        'acme/webapp',
+      ),
+    ).rejects.toThrow();
+    expect(signals[2]).toBeInstanceOf(AbortSignal);
+  });
 });

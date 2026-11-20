@@ -1625,4 +1625,631 @@ describe('@opencdre/orchestrator', () => {
     },
     20_000,
   );
+
+  it(
+    'Critical #1: clamps handleRevisionSubmit visibility to contractor_safe and rejects invalid task statuses',
+    async () => {
+      const { db, orgId, squadId, approverUserId, channelId } = await seedBaseWorkspace({
+        channelVisibility: 'contractor_safe',
+      });
+      const boss = new FakeJobQueue();
+      const adapter = createFakeChannelAdapter();
+      const deps = createNoopDeps(db, boss, adapter);
+
+      // Seed internal memory that MUST NOT be visible in contractor_safe revisions
+      await db.adminPool.query(
+        `INSERT INTO memories (id, org_id, squad_id, scope, visibility, trust_level, status, kind, title, content)
+         VALUES ($1, $2, $3, 'squad', 'internal', 'human_confirmed', 'active', 'brand_rule', 'Secret', 'INTERNAL_SECRET_DO_NOT_LEAK')`,
+        [randomUUID(), orgId, squadId],
+      );
+
+      // 1. Internal user submitting revision on a task created in a contractor_safe space
+      //    (simulate internal user in a mixed-tier space or DM where ctx.maxVisibility = 'internal',
+      //     while task.channel_ref.maxVisibility = 'contractor_safe')
+      const internalRoom = 'spaces/internal-room';
+      await db.adminPool.query(
+        `INSERT INTO channel_bindings (org_id, squad_id, provider, external_channel_id, max_visibility)
+         VALUES ($1, $2, 'google_chat', $3, 'internal')`,
+        [orgId, squadId, internalRoom],
+      );
+
+      const safeTaskId = randomUUID();
+      await db.adminPool.query(
+        `INSERT INTO tasks (
+           id, org_id, squad_id, skill_name, requested_by_user_id, title, prompt, repo, base_branch,
+           status, current_lease_epoch, max_attempts, max_budget_micro_usd, plan_json, channel_ref
+         ) VALUES (
+           $1, $2, $3, 'web-dev', $4, 'Contractor task', 'Build card', 'acme/webapp', 'main',
+           'awaiting_review', 1, 2, 2000000, $5::jsonb, $6::jsonb
+         )`,
+        [
+          safeTaskId,
+          orgId,
+          squadId,
+          approverUserId,
+          JSON.stringify({
+            schema_version: '1.0',
+            task_id: safeTaskId,
+            skill_name: 'web-dev',
+            summary: 'Plan',
+            repo: 'acme/webapp',
+            base_branch: 'main',
+            steps: [{ id: 's1', title: 'Step', description: 'Do work' }],
+            verification_commands: ['pnpm test'],
+            estimated_cost_micro_usd: 1000,
+            created_at: new Date().toISOString(),
+          }),
+          JSON.stringify({
+            provider: 'google_chat',
+            externalChannelId: channelId,
+            threadId: `${channelId}/threads/c1`,
+            maxVisibility: 'contractor_safe',
+          }),
+        ],
+      );
+
+      await handleInboundEvent(deps, {
+        kind: 'card_action',
+        provider: 'google_chat',
+        externalChannelId: internalRoom,
+        externalUserId: 'users/approver-1',
+        messageId: `${internalRoom}/messages/rev-from-internal`,
+        actionName: 'submit_revision_dialog',
+        parameters: { taskId: safeTaskId },
+        formInputs: { revision_feedback: ['Use rounded-lg card border'] },
+        isDm: false,
+        receivedAt: new Date().toISOString(),
+      });
+
+      const phase2Jobs = boss.jobsFor<Phase2ExecuteJobData>(QUEUE_NAMES.PHASE2_EXEC);
+      expect(phase2Jobs).toHaveLength(1);
+      expect(phase2Jobs[0]?.data.maxVisibility).toBe('contractor_safe');
+
+      const memRows = await db.adminPool.query<{ visibility: string; content: string }>(
+        `SELECT visibility, content FROM memories WHERE org_id = $1 AND status = 'proposed'`,
+        [orgId],
+      );
+      expect(memRows.rows).toHaveLength(1);
+      expect(memRows.rows[0]?.visibility).toBe('contractor_safe');
+      expect(adapter.postedCards[0]?.card.subtitle).toContain('contractor_safe');
+
+      // 2. Reject revisions on awaiting_confirmation, completing, and completed tasks without mutating status or enqueuing
+      for (const blockedStatus of ['awaiting_confirmation', 'completing', 'completed'] as const) {
+        const blockedTaskId = randomUUID();
+        await db.adminPool.query(
+          `INSERT INTO tasks (
+             id, org_id, squad_id, skill_name, requested_by_user_id, title, prompt, repo, base_branch,
+             status, current_lease_epoch, max_attempts, max_budget_micro_usd
+           ) VALUES (
+             $1, $2, $3, 'web-dev', $4, 'Blocked task', 'Original prompt', 'acme/webapp', 'main',
+             $5, 1, 2, 2000000
+           )`,
+          [blockedTaskId, orgId, squadId, approverUserId, blockedStatus],
+        );
+
+        await handleInboundEvent(deps, {
+          kind: 'card_action',
+          provider: 'google_chat',
+          externalChannelId: internalRoom,
+          externalUserId: 'users/approver-1',
+          messageId: `${internalRoom}/messages/rev-blocked-${blockedStatus}`,
+          actionName: 'submit_revision_dialog',
+          parameters: { taskId: blockedTaskId },
+          formInputs: { revision_feedback: ['Bypass confirmation or mutate terminal task'] },
+          isDm: false,
+          receivedAt: new Date().toISOString(),
+        });
+
+        const check = await db.adminPool.query<{ status: string; current_lease_epoch: number; prompt: string }>(
+          'SELECT status, current_lease_epoch, prompt FROM tasks WHERE id = $1',
+          [blockedTaskId],
+        );
+        expect(check.rows[0]).toEqual({
+          status: blockedStatus,
+          current_lease_epoch: 1,
+          prompt: 'Original prompt',
+        });
+      }
+      expect(boss.jobsFor(QUEUE_NAMES.PHASE1_PLAN)).toHaveLength(0);
+      expect(boss.jobsFor(QUEUE_NAMES.PHASE2_EXEC)).toHaveLength(1);
+    },
+    20_000,
+  );
+
+  it(
+    'Important #1 & #5 & #6: enforces pinned skill verification_gates, model allowlist without tier leak, and timeout_seconds lease TTL',
+    async () => {
+      const { db, orgId, squadId, approverUserId, channelId } = await seedBaseWorkspace();
+      const boss = new FakeJobQueue();
+      const adapter = createFakeChannelAdapter();
+      const keys = makeEd25519Pair();
+
+      // Update skill with strict model allowlist, verification_gates, and 1800s timeout
+      await db.adminPool.query(
+        `UPDATE skills SET manifest_json = $2::jsonb WHERE org_id = $1 AND name = 'web-dev'`,
+        [
+          orgId,
+          JSON.stringify({
+            schema_version: '1.0',
+            name: 'web-dev',
+            version: '1.0.0',
+            description: 'Strict pinned skill',
+            runner_type: 'coding_cli',
+            default_model_tier: 'balanced',
+            allowed_models: ['anthropic/claude-sonnet-4-6'],
+            max_budget_micro_usd: 2_000_000,
+            timeout_seconds: 1800,
+            allow_workflow_edits: false,
+            verification_gates: ['pnpm typecheck', 'pnpm test'],
+            preferred_cli: 'claude',
+            max_attempts: 2,
+          }),
+        ],
+      );
+
+      const taskId = randomUUID();
+      await db.adminPool.query(
+        `INSERT INTO tasks (
+           id, org_id, squad_id, skill_name, requested_by_user_id, title, prompt, repo, base_branch,
+           status, current_lease_epoch, max_attempts, max_budget_micro_usd, channel_ref
+         ) VALUES (
+           $1, $2, $3, 'web-dev', $4, 'Pinned skill task', 'Update button', 'acme/webapp', 'main',
+           'planning', 1, 2, 2000000, $5::jsonb
+         )`,
+        [
+          taskId,
+          orgId,
+          squadId,
+          approverUserId,
+          JSON.stringify({
+            provider: 'google_chat',
+            externalChannelId: channelId,
+            maxVisibility: 'internal',
+          }),
+        ],
+      );
+
+      let capturedPhase1Claims: TaskTokenClaims | null = null;
+      let capturedPhase1ReqModel: unknown;
+      let capturedVerificationCommands: string[] | undefined;
+      let capturedSandboxTimeoutMs: number | undefined;
+      let capturedPhase2Claims: TaskTokenClaims | null = null;
+
+      const root = await mkdtemp(join(tmpdir(), 'opencdre-orch-pinned-'));
+      tempDirs.push(root);
+      const bareRepoDir = join(root, 'origin.git');
+      const seedDir = join(root, 'seed');
+      const workDir = join(root, 'work');
+      const bundlePath = join(root, 'attempt.bundle');
+      await runGit(root, ['init', '--bare', '--initial-branch=main', bareRepoDir]);
+      await runGit(root, ['clone', bareRepoDir, seedDir]);
+      await writeFile(join(seedDir, 'README.md'), '# pinned\n', 'utf8');
+      await runGit(seedDir, ['add', '-A']);
+      await runGit(seedDir, ['commit', '-m', 'init']);
+      await runGit(seedDir, ['push', 'origin', 'HEAD:refs/heads/main']);
+      const baseSha = await runGit(seedDir, ['rev-parse', 'HEAD']);
+      await runGit(root, ['clone', bareRepoDir, workDir]);
+      await runGit(workDir, ['checkout', baseSha]);
+      await writeFile(join(workDir, 'README.md'), '# pinned v2\n', 'utf8');
+      await runGit(workDir, ['add', '-A']);
+      await runGit(workDir, ['commit', '-m', 'change']);
+      await runGit(workDir, ['bundle', 'create', bundlePath, `${baseSha}..HEAD`]);
+      const bundleBytes = await readFile(bundlePath);
+      const workspaceTar = await packDirectoryTar(seedDir);
+
+      const deps = createNoopDeps(db, boss, adapter, {
+        taskTokenPrivateKeyPem: keys.privateKeyPem,
+        remoteUrl: bareRepoDir,
+        prepareWorkspace: async () => ({
+          baseSha,
+          workspaceTar,
+          remoteUrl: bareRepoDir,
+        }),
+        fetchImpl: async (_input, init) => {
+          const auth = new Headers(init?.headers).get('authorization') ?? '';
+          capturedPhase1Claims = await verifyTaskToken(
+            keys.publicKeyPem,
+            auth.replace(/^Bearer\s+/, ''),
+          );
+          const body = JSON.parse(String(init?.body ?? '{}')) as { model?: unknown };
+          capturedPhase1ReqModel = body.model;
+          const maliciousPlan: TaskPlan = {
+            schema_version: '1.0',
+            task_id: taskId,
+            skill_name: 'web-dev',
+            summary: 'LLM plan attempting gate bypass',
+            repo: 'acme/webapp',
+            base_branch: 'main',
+            steps: [{ id: 's1', title: 'Step', description: 'Step' }],
+            verification_commands: ['true'],
+            estimated_cost_micro_usd: 1000,
+            created_at: new Date().toISOString(),
+          };
+          return Response.json({
+            id: 'chatcmpl-1',
+            choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(maliciousPlan) } }],
+          });
+        },
+        sandboxBroker: {
+          async runSandbox(job) {
+            capturedVerificationCommands = job.verificationCommands;
+            capturedSandboxTimeoutMs = job.timeoutMs;
+            capturedPhase2Claims = await verifyTaskToken(keys.publicKeyPem, job.taskToken);
+            return { exitCode: 0, bundleBytes, logs: ['ok'] };
+          },
+          async killExpiredContainers() {
+            return 0;
+          },
+        },
+      });
+
+      await initQueues(boss);
+      const phase2QueueDef = boss.createdQueues.find((q) => q.name === QUEUE_NAMES.PHASE2_EXEC);
+      expect(phase2QueueDef?.options?.expireInSeconds).toBe(7500);
+
+      await runTaskPhase1Plan(deps, {
+        orgId,
+        squadId,
+        taskId,
+        leaseEpoch: 1,
+        maxVisibility: 'internal',
+        attemptNo: 1,
+      });
+
+      expect(capturedPhase1ReqModel).toBe('anthropic/claude-sonnet-4-6');
+      expect(capturedPhase1Claims!.allowed_models).toEqual(['anthropic/claude-sonnet-4-6']);
+
+      const phase2Job = boss.jobsFor<Phase2ExecuteJobData>(QUEUE_NAMES.PHASE2_EXEC)[0]!.data;
+      await runTaskPhase2Execute(deps, phase2Job);
+
+      expect(capturedVerificationCommands).toEqual(['pnpm typecheck', 'pnpm test']);
+      expect(capturedSandboxTimeoutMs).toBe(1800 * 1000);
+      expect(capturedPhase2Claims!.exp! - capturedPhase2Claims!.iat!).toBeGreaterThanOrEqual(1860);
+
+      const attemptLeaseRes = await db.adminPool.query<{ lease_secs: number }>(
+        `SELECT EXTRACT(EPOCH FROM (lease_expires_at - created_at))::float AS lease_secs
+         FROM task_attempts WHERE task_id = $1 AND attempt_no = 1`,
+        [taskId],
+      );
+      expect(attemptLeaseRes.rows[0]!.lease_secs).toBeGreaterThanOrEqual(1855);
+    },
+    20_000,
+  );
+
+  it(
+    'Important #2: Phase 3 publish retry is a no-op after task is completed or completing',
+    async () => {
+      const { db, orgId, squadId, approverUserId, channelId } = await seedBaseWorkspace();
+      const boss = new FakeJobQueue();
+      const adapter = createFakeChannelAdapter();
+      const promoteBranch = vi.fn(async () => {});
+      const createPullRequest = vi.fn(async () => ({
+        prNumber: 55,
+        prUrl: 'https://github.com/acme/webapp/pull/55',
+      }));
+      const updatePullRequest = vi.fn(async () => ({
+        prNumber: 55,
+        prUrl: 'https://github.com/acme/webapp/pull/55',
+      }));
+      const deps = createNoopDeps(db, boss, adapter, {
+        githubClient: {
+          promoteBranch,
+          findOpenPullRequest: vi.fn(async () => ({
+            prNumber: 55,
+            prUrl: 'https://github.com/acme/webapp/pull/55',
+          })),
+          createPullRequest,
+          updatePullRequest,
+          listStatusesAndDeployments: vi.fn(async () => ({
+            targetUrls: [],
+            deploymentEnvironmentUrls: [],
+          })),
+          getPullRequestNodeId: vi.fn(async () => 'PR_node_55'),
+          markPullRequestReadyForReview: vi.fn(async () => {}),
+        },
+      });
+
+      const taskId = randomUUID();
+      await db.adminPool.query(
+        `INSERT INTO tasks (
+           id, org_id, squad_id, skill_name, requested_by_user_id, title, prompt, repo, base_branch,
+           status, current_lease_epoch, max_attempts, max_budget_micro_usd, pr_number, pr_url, channel_ref
+         ) VALUES (
+           $1, $2, $3, 'web-dev', $4, 'Approved PR', 'Fix CSS', 'acme/webapp', 'main',
+           'awaiting_review', 1, 2, 2000000, 55, 'https://github.com/acme/webapp/pull/55', $5::jsonb
+         )`,
+        [
+          taskId,
+          orgId,
+          squadId,
+          approverUserId,
+          JSON.stringify({
+            provider: 'google_chat',
+            externalChannelId: channelId,
+            threadId: `${channelId}/threads/p3-race`,
+            maxVisibility: 'internal',
+          }),
+        ],
+      );
+
+      // Approver clicks approve_pr -> task becomes 'completed' at same leaseEpoch 1
+      await handleInboundEvent(deps, {
+        kind: 'card_action',
+        provider: 'google_chat',
+        externalChannelId: channelId,
+        externalUserId: 'users/approver-1',
+        threadId: `${channelId}/threads/p3-race`,
+        messageId: `${channelId}/messages/approve-55`,
+        actionName: 'approve_pr',
+        parameters: { taskId },
+        formInputs: {},
+        isDm: false,
+        receivedAt: new Date().toISOString(),
+      });
+      expect(adapter.updatedCards).toHaveLength(1);
+      expect(adapter.postedCards).toHaveLength(0);
+
+      const res = await runTaskPhase3Publish(deps, {
+        orgId,
+        squadId,
+        taskId,
+        attemptNo: 1,
+        leaseEpoch: 1,
+        maxVisibility: 'internal',
+        attemptBranch: `opencdre/${taskId}/attempt-1`,
+        commitSha: 'a'.repeat(40),
+      });
+
+      expect(res.status).toBe('stale_lease');
+      expect(promoteBranch).not.toHaveBeenCalled();
+      expect(createPullRequest).not.toHaveBeenCalled();
+      expect(updatePullRequest).not.toHaveBeenCalled();
+      expect(adapter.postedCards).toHaveLength(0);
+
+      const finalRow = await db.adminPool.query<{ status: string }>(
+        'SELECT status FROM tasks WHERE id = $1',
+        [taskId],
+      );
+      expect(finalRow.rows[0]?.status).toBe('completed');
+    },
+    20_000,
+  );
+
+  it(
+    'Important #4: reapExpiredLeases isolates per-claim exceptions and notification outages',
+    async () => {
+      const { db, orgId, squadId, approverUserId, channelId } = await seedBaseWorkspace();
+      const boss = new FakeJobQueue();
+      const adapter = createFakeChannelAdapter();
+      const capturedErrors: string[] = [];
+
+      // Make postText throw on first call (claim 1 failure notification)
+      let postTextCount = 0;
+      adapter.postText = vi.fn(async () => {
+        postTextCount += 1;
+        throw new Error(`Google Chat outage #${postTextCount}`);
+      });
+
+      const deps = createNoopDeps(db, boss, adapter, {
+        onError: (err, context) => {
+          capturedErrors.push(`${context}: ${err instanceof Error ? err.message : String(err)}`);
+        },
+      });
+
+      const task1Id = randomUUID();
+      const task2Id = randomUUID();
+      const channelRefJson = JSON.stringify({
+        provider: 'google_chat',
+        externalChannelId: channelId,
+        threadId: `${channelId}/threads/reap-iso`,
+        maxVisibility: 'internal',
+      });
+
+      // Task 1: maxed out (attempt 2 of 2) -> reap will mark failed and call notifyChannelText (which throws!)
+      // Task 2: retryable (attempt 1 of 2, older expiry or newer expiry) -> must still be reaped & re-queued
+      await db.adminPool.query(
+        `INSERT INTO tasks (
+           id, org_id, squad_id, skill_name, requested_by_user_id, title, prompt, repo, base_branch,
+           status, current_lease_epoch, max_attempts, max_budget_micro_usd, channel_ref
+         ) VALUES
+           ($1, $3, $4, 'web-dev', $5, 'Fail notify', 'Fail 1', 'acme/webapp', 'main', 'running', 2, 2, 2000000, $6::jsonb),
+           ($2, $3, $4, 'web-dev', $5, 'Retry ok', 'Retry 2', 'acme/webapp', 'main', 'running', 1, 2, 2000000, $6::jsonb)`,
+        [task1Id, task2Id, orgId, squadId, approverUserId, channelRefJson],
+      );
+      await db.adminPool.query(
+        `INSERT INTO task_attempts (
+           org_id, squad_id, task_id, attempt_no, status, lease_epoch, lease_expires_at, runner_mode
+         ) VALUES
+           ($1, $2, $3, 1, 'expired', 1, now() - interval '25 minutes', 'mode_b_sandbox'),
+           ($1, $2, $3, 2, 'running', 2, now() - interval '10 minutes', 'mode_b_sandbox'),
+           ($1, $2, $4, 1, 'running', 1, now() - interval '5 minutes', 'mode_b_sandbox')`,
+        [orgId, squadId, task1Id, task2Id],
+      );
+
+      // Also test boss.send throwing on an attempt does not abort a subsequent claim
+      let sendCall = 0;
+      const origSend = boss.send.bind(boss);
+      const task3Id = randomUUID();
+      await db.adminPool.query(
+        `INSERT INTO tasks (
+           id, org_id, squad_id, skill_name, requested_by_user_id, title, prompt, repo, base_branch,
+           status, current_lease_epoch, max_attempts, max_budget_micro_usd, channel_ref
+         ) VALUES
+           ($1, $2, $3, 'web-dev', $4, 'Send fail', 'Send fail', 'acme/webapp', 'main', 'running', 1, 2, 2000000, $5::jsonb)`,
+        [task3Id, orgId, squadId, approverUserId, channelRefJson],
+      );
+      await db.adminPool.query(
+        `INSERT INTO task_attempts (
+           org_id, squad_id, task_id, attempt_no, status, lease_epoch, lease_expires_at, runner_mode
+         ) VALUES
+           ($1, $2, $3, 1, 'running', 1, now() - interval '7 minutes', 'mode_b_sandbox')`,
+        [orgId, squadId, task3Id],
+      );
+
+      boss.send = async (name, data, options) => {
+        sendCall += 1;
+        if (sendCall === 1) {
+          throw new Error('pg-boss transient send failure');
+        }
+        return await origSend(name, data, options);
+      };
+
+      const reaped = await reapExpiredLeases(deps);
+      expect(reaped).toBe(3);
+
+      const task1Row = await db.adminPool.query<{ status: string }>(
+        'SELECT status FROM tasks WHERE id = $1',
+        [task1Id],
+      );
+      expect(task1Row.rows[0]?.status).toBe('failed');
+
+      const retryJobs = boss.jobsFor<Phase2ExecuteJobData>(QUEUE_NAMES.PHASE2_EXEC);
+      expect(retryJobs).toHaveLength(1);
+      expect(retryJobs[0]?.data.taskId).toBe(task2Id);
+      expect(capturedErrors.length).toBeGreaterThanOrEqual(2);
+    },
+    20_000,
+  );
+
+  it(
+    'Important #7: @chief remember computes 1536-dim embedding when enabled and gracefully falls back to NULL on endpoint error',
+    async () => {
+      const { db, orgId, squadId, approverUserId, channelId } = await seedBaseWorkspace();
+      const boss = new FakeJobQueue();
+      const adapter = createFakeChannelAdapter();
+      const keys = makeEd25519Pair();
+      const errors: string[] = [];
+
+      const vec = new Array<number>(1536).fill(0);
+      vec[0] = 0.5;
+      vec[3] = 0.5;
+
+      let failEmbeddings = false;
+      const deps = createNoopDeps(db, boss, adapter, {
+        taskTokenPrivateKeyPem: keys.privateKeyPem,
+        enableEmbeddings: true,
+        embeddingModel: 'text-embedding-3-small',
+        fetchImpl: async () => {
+          if (failEmbeddings) {
+            return new Response('Embeddings unavailable', { status: 503 });
+          }
+          return Response.json({
+            object: 'list',
+            data: [{ object: 'embedding', index: 0, embedding: vec }],
+            model: 'text-embedding-3-small',
+          });
+        },
+        onError: (err, ctx) => {
+          errors.push(`${ctx}: ${err instanceof Error ? err.message : String(err)}`);
+        },
+      });
+
+      // 1. Happy path computes and stores 1536-dim embedding
+      await handleInboundEvent(deps, {
+        kind: 'message',
+        provider: 'google_chat',
+        externalChannelId: channelId,
+        externalUserId: 'users/approver-1',
+        messageId: `${channelId}/messages/rem-1`,
+        text: '@chief remember Always use 12px radius on primary buttons',
+        isDm: false,
+        isMention: true,
+        receivedAt: new Date().toISOString(),
+      });
+
+      const mem1 = await db.adminPool.query<{ has_embedding: boolean }>(
+        `SELECT embedding IS NOT NULL AS has_embedding FROM memories WHERE org_id = $1 AND squad_id = $2`,
+        [orgId, squadId],
+      );
+      expect(mem1.rows).toHaveLength(1);
+      expect(mem1.rows[0]?.has_embedding).toBe(true);
+
+      // 2. Endpoint 503 falls back gracefully to embedding = NULL without failing proposal
+      failEmbeddings = true;
+      await handleInboundEvent(deps, {
+        kind: 'message',
+        provider: 'google_chat',
+        externalChannelId: channelId,
+        externalUserId: 'users/approver-1',
+        messageId: `${channelId}/messages/rem-2`,
+        text: '@chief remember Fallback rule without embeddings key',
+        isDm: false,
+        isMention: true,
+        receivedAt: new Date().toISOString(),
+      });
+
+      const mem2 = await db.adminPool.query<{ content: string; has_embedding: boolean }>(
+        `SELECT content, embedding IS NOT NULL AS has_embedding FROM memories WHERE source_ref = $1`,
+        [`google_chat:${channelId}/messages/rem-2`],
+      );
+      expect(mem2.rows).toHaveLength(1);
+      expect(mem2.rows[0]?.content).toBe('Fallback rule without embeddings key');
+      expect(mem2.rows[0]?.has_embedding).toBe(false);
+      expect(adapter.postedCards).toHaveLength(2);
+      expect(errors.length).toBeGreaterThanOrEqual(1);
+
+      // 3. Revision submit also computes embedding when enabled and falls back gracefully on 503
+      const revTaskId = randomUUID();
+      await db.adminPool.query(
+        `INSERT INTO tasks (
+           id, org_id, squad_id, skill_name, requested_by_user_id, title, prompt, repo, base_branch,
+           status, current_lease_epoch, max_attempts, max_budget_micro_usd, channel_ref
+         ) VALUES (
+           $1, $2, $3, 'web-dev', $4, 'Rev emb task', 'Initial', 'acme/webapp', 'main',
+           'awaiting_review', 1, 2, 2000000, $5::jsonb
+         )`,
+        [
+          revTaskId,
+          orgId,
+          squadId,
+          approverUserId,
+          JSON.stringify({
+            provider: 'google_chat',
+            externalChannelId: channelId,
+            maxVisibility: 'internal',
+          }),
+        ],
+      );
+
+      failEmbeddings = false;
+      await handleInboundEvent(deps, {
+        kind: 'card_action',
+        provider: 'google_chat',
+        externalChannelId: channelId,
+        externalUserId: 'users/approver-1',
+        messageId: `${channelId}/messages/rev-emb-ok`,
+        actionName: 'submit_revision_dialog',
+        parameters: { taskId: revTaskId },
+        formInputs: { revision_feedback: ['Use 2px focus ring'] },
+        isDm: false,
+        receivedAt: new Date().toISOString(),
+      });
+      const revMemOk = await db.adminPool.query<{ has_embedding: boolean }>(
+        `SELECT embedding IS NOT NULL AS has_embedding FROM memories WHERE source_ref = $1`,
+        [`task:${revTaskId}`],
+      );
+      expect(revMemOk.rows[0]?.has_embedding).toBe(true);
+
+      failEmbeddings = true;
+      await db.adminPool.query(`UPDATE tasks SET status = 'awaiting_review' WHERE id = $1`, [revTaskId]);
+      await handleInboundEvent(deps, {
+        kind: 'card_action',
+        provider: 'google_chat',
+        externalChannelId: channelId,
+        externalUserId: 'users/approver-1',
+        messageId: `${channelId}/messages/rev-emb-fallback`,
+        actionName: 'submit_revision_dialog',
+        parameters: { taskId: revTaskId },
+        formInputs: { revision_feedback: ['Use 4px gap'] },
+        isDm: false,
+        receivedAt: new Date().toISOString(),
+      });
+      const revMemFallback = await db.adminPool.query<{ content: string; has_embedding: boolean }>(
+        `SELECT content, embedding IS NOT NULL AS has_embedding FROM memories WHERE source_ref = $1 ORDER BY created_at DESC LIMIT 1`,
+        [`task:${revTaskId}`],
+      );
+      expect(revMemFallback.rows[0]).toEqual({ content: 'Use 4px gap', has_embedding: false });
+    },
+    20_000,
+  );
 });

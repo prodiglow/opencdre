@@ -14,6 +14,11 @@ const GOOGLE_CHAT_BOT_SCOPE = 'https://www.googleapis.com/auth/chat.bot';
 const DEFAULT_OAUTH_TOKEN_URI = 'https://oauth2.googleapis.com/token';
 const DEFAULT_CHAT_API_BASE_URL = 'https://chat.googleapis.com/v1';
 const DEFAULT_CHAT_UPLOAD_BASE_URL = 'https://chat.googleapis.com/upload/v1';
+const DEFAULT_CHAT_REQUEST_TIMEOUT_MS = 30_000;
+
+function buildTimeoutSignal(timeoutMs: number): AbortSignal {
+  return AbortSignal.timeout(Math.max(1, Math.trunc(timeoutMs)));
+}
 
 export interface GoogleChatServiceAccount {
   client_email: string;
@@ -28,6 +33,7 @@ export interface GoogleChatAdapterConfig {
   fetchImpl?: typeof fetch;
   apiBaseUrl?: string;
   uploadBaseUrl?: string;
+  requestTimeoutMs?: number;
 }
 
 export interface NormalizedGoogleChatResult {
@@ -575,12 +581,18 @@ function assertMessageName(messageName: string): string {
 class GoogleChatAccessTokenProvider {
   private readonly sa: GoogleChatServiceAccount;
   private readonly fetchImpl: typeof fetch;
+  private readonly requestTimeoutMs: number;
   private cachedToken: { token: string; expiresAtMs: number } | null = null;
   private inflight: Promise<string> | null = null;
 
-  constructor(sa: GoogleChatServiceAccount, fetchImpl: typeof fetch) {
+  constructor(
+    sa: GoogleChatServiceAccount,
+    fetchImpl: typeof fetch,
+    requestTimeoutMs: number = DEFAULT_CHAT_REQUEST_TIMEOUT_MS,
+  ) {
     this.sa = sa;
     this.fetchImpl = fetchImpl;
+    this.requestTimeoutMs = requestTimeoutMs;
   }
 
   async getAccessToken(): Promise<string> {
@@ -624,6 +636,7 @@ class GoogleChatAccessTokenProvider {
 
     const response = await this.fetchImpl(tokenUri, {
       method: 'POST',
+      signal: buildTimeoutSignal(this.requestTimeoutMs),
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
@@ -659,13 +672,15 @@ export async function uploadGoogleChatAttachment(
   const fetchImpl = config.fetch ?? config.fetchImpl ?? globalThis.fetch;
   const uploadBaseUrl = (config.uploadBaseUrl ?? DEFAULT_CHAT_UPLOAD_BASE_URL).replace(/\/+$/, '');
   const spaceName = assertSpaceName(input.spaceName);
+  const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_CHAT_REQUEST_TIMEOUT_MS;
 
-  const tokenProvider = new GoogleChatAccessTokenProvider(sa, fetchImpl);
+  const tokenProvider = new GoogleChatAccessTokenProvider(sa, fetchImpl, requestTimeoutMs);
   const accessToken = await tokenProvider.getAccessToken();
 
   const url = `${uploadBaseUrl}/${spaceName}/attachments:upload?uploadType=media`;
   const response = await fetchImpl(url, {
     method: 'POST',
+    signal: buildTimeoutSignal(requestTimeoutMs),
     headers: {
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': input.contentType,
@@ -690,7 +705,8 @@ export function createGoogleChatAdapter(config: GoogleChatAdapterConfig): Channe
   const sa = parseServiceAccount(config.serviceAccountJson);
   const fetchImpl = config.fetch ?? config.fetchImpl ?? globalThis.fetch;
   const apiBaseUrl = (config.apiBaseUrl ?? DEFAULT_CHAT_API_BASE_URL).replace(/\/+$/, '');
-  const tokenProvider = new GoogleChatAccessTokenProvider(sa, fetchImpl);
+  const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_CHAT_REQUEST_TIMEOUT_MS;
+  const tokenProvider = new GoogleChatAccessTokenProvider(sa, fetchImpl, requestTimeoutMs);
 
   async function createMessage(
     target: { externalChannelId: string; threadId?: string },
@@ -709,6 +725,7 @@ export function createGoogleChatAdapter(config: GoogleChatAdapterConfig): Channe
 
     const response = await fetchImpl(`${apiBaseUrl}/${spaceName}/messages${query}`, {
       method: 'POST',
+      signal: buildTimeoutSignal(requestTimeoutMs),
       headers: {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
@@ -761,6 +778,7 @@ export function createGoogleChatAdapter(config: GoogleChatAdapterConfig): Channe
 
       const response = await fetchImpl(`${apiBaseUrl}/${messageName}?updateMask=cardsV2`, {
         method: 'PATCH',
+        signal: buildTimeoutSignal(requestTimeoutMs),
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',

@@ -191,7 +191,7 @@ const QUEUE_DEFINITIONS: ReadonlyArray<{ name: QueueName; options: QueueCreateOp
       name: QUEUE_NAMES.PHASE2_EXEC,
       // CRITICAL: pg-boss must never auto-retry Phase 2 behind our lease epoch back.
       retryLimit: 0,
-      expireInSeconds: 1200,
+      expireInSeconds: 7500,
     },
   },
   {
@@ -227,7 +227,7 @@ export async function initQueues(boss: JobQueueLike | PgBoss): Promise<void> {
 }
 
 export function resolveChannelAdapter(
-  deps: OrchestratorDeps,
+  deps: Pick<OrchestratorDeps, 'channels' | 'channelAdapter'>,
   provider: ChannelProvider,
 ): ChannelAdapter | undefined {
   const mapped = deps.channels?.[provider];
@@ -298,7 +298,10 @@ export async function notifyChannelText(
 }
 
 export async function resolveGitHubClient(
-  deps: OrchestratorDeps,
+  deps: Pick<
+    OrchestratorDeps,
+    'githubClient' | 'githubClientFactory' | 'githubApp' | 'fetchImpl'
+  >,
   repo: string,
 ): Promise<GitHubClient> {
   if (deps.githubClient) {

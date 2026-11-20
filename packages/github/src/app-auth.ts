@@ -7,7 +7,10 @@ export interface GitHubAppConfig {
   privateKeyPem: string;
   apiBaseUrl?: string;
   fetchImpl?: typeof fetch;
+  requestTimeoutMs?: number;
 }
+
+const DEFAULT_APP_AUTH_TIMEOUT_MS = 30_000;
 
 export interface InstallationTokenResult {
   token: string;
@@ -96,8 +99,10 @@ async function requestInstallationToken(
   const appJwt = await createGitHubAppJwt(config);
   const url = `${apiBaseUrl}/app/installations/${installationId}/access_tokens`;
 
+  const timeoutMs = Math.max(1, Math.trunc(config.requestTimeoutMs ?? DEFAULT_APP_AUTH_TIMEOUT_MS));
   const response = await fetchImpl(url, {
     method: 'POST',
+    signal: AbortSignal.timeout(timeoutMs),
     headers: {
       Authorization: `Bearer ${appJwt}`,
       Accept: 'application/vnd.github+json',

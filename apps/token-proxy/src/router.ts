@@ -155,6 +155,12 @@ function resolveUpstreamUrl(
 
 function defaultModelForTier(provider: string, tier: ModelTier): string {
   const p = provider.toLowerCase();
+  if (p === 'openrouter') {
+    if (tier === 'embeddings') return 'openai/text-embedding-3-small';
+    if (tier === 'frontier') return 'anthropic/claude-sonnet-4-6';
+    if (tier === 'fast_bulk') return 'openai/gpt-4o-mini';
+    return 'openai/gpt-4o';
+  }
   if (tier === 'embeddings') {
     return 'text-embedding-3-small';
   }
@@ -286,6 +292,11 @@ async function loadHealthyCandidates(
     [orgId, tier, requestedModel],
   );
 
+  const isAuthorizedTierAlias =
+    VALID_TIERS.has(requestedModel as ModelTier) &&
+    requestedModel === tier &&
+    isModelAllowed(allowedModels, tier);
+
   const candidates: ProviderCandidate[] = [];
   for (const row of res.rows) {
     // Ensure failover never routes to a specific model outside claims.allowed_models
@@ -299,6 +310,14 @@ async function loadHealthyCandidates(
       (VALID_TIERS.has(requestedModel as ModelTier)
         ? defaultModelForTier(row.provider, tier)
         : requestedModel);
+
+    if (
+      row.model === null &&
+      !isAuthorizedTierAlias &&
+      !isModelAllowed(allowedModels, effectiveModel)
+    ) {
+      continue;
+    }
 
     candidates.push({
       id: row.id,

@@ -74,6 +74,15 @@ export interface GitHubClientConfig {
   apiBaseUrl?: string;
   graphqlUrl?: string;
   fetchImpl?: typeof fetch;
+  requestTimeoutMs?: number;
+}
+
+const DEFAULT_GITHUB_REQUEST_TIMEOUT_MS = 30_000;
+
+function buildTimeoutSignal(timeoutMs: number, callerSignal?: AbortSignal | null): AbortSignal {
+  const effectiveMs = Math.max(1, Math.trunc(timeoutMs));
+  const timeoutSignal = AbortSignal.timeout(effectiveMs);
+  return callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
 }
 
 export interface FencedPublishInput {
@@ -127,6 +136,7 @@ export function createGitHubClient(config: GitHubClientConfig): GitHubClient {
   const apiBaseUrl = (config.apiBaseUrl ?? 'https://api.github.com').replace(/\/+$/, '');
   const graphqlUrl = (config.graphqlUrl ?? `${apiBaseUrl}/graphql`).replace(/\/+$/, '');
   const fetchImpl = config.fetchImpl ?? fetch;
+  const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_GITHUB_REQUEST_TIMEOUT_MS;
 
   async function requestJson<T>(
     url: string,
@@ -134,6 +144,7 @@ export function createGitHubClient(config: GitHubClientConfig): GitHubClient {
   ): Promise<{ status: number; data: T }> {
     const response = await fetchImpl(url, {
       ...init,
+      signal: buildTimeoutSignal(requestTimeoutMs, init.signal),
       headers: {
         Authorization: `Bearer ${config.token}`,
         Accept: 'application/vnd.github+json',
@@ -166,6 +177,7 @@ export function createGitHubClient(config: GitHubClientConfig): GitHubClient {
 
       const getResp = await fetchImpl(getRefUrl, {
         method: 'GET',
+        signal: buildTimeoutSignal(requestTimeoutMs),
         headers: {
           Authorization: `Bearer ${config.token}`,
           Accept: 'application/vnd.github+json',
@@ -394,11 +406,12 @@ export async function promoteAndOpenDraftPr(
   return await withScopedContext(appPool, ctx, async (client) => {
     const taskRes = await client.query<{
       id: string;
+      status: string;
       current_lease_epoch: number;
       pr_number: number | null;
       pr_url: string | null;
     }>(
-      `SELECT id, current_lease_epoch, pr_number, pr_url
+      `SELECT id, status, current_lease_epoch, pr_number, pr_url
        FROM tasks
        WHERE id = $1
        FOR UPDATE`,
@@ -411,8 +424,17 @@ export async function promoteAndOpenDraftPr(
     }
 
     const currentEpoch = Number(taskRow.current_lease_epoch);
-    if (currentEpoch !== input.leaseEpoch) {
-      throw new StaleLeaseError(input.leaseEpoch, currentEpoch);
+    if (
+      currentEpoch !== input.leaseEpoch ||
+      taskRow.status === 'cancelled' ||
+      taskRow.status === 'completing' ||
+      taskRow.status === 'completed'
+    ) {
+      throw new StaleLeaseError(
+        input.leaseEpoch,
+        currentEpoch,
+        `Cannot publish Draft PR: task ${input.taskId} is in status "${taskRow.status}" (epoch ${currentEpoch})`,
+      );
     }
 
     await gh.promoteBranch({
@@ -449,7 +471,8 @@ export async function promoteAndOpenDraftPr(
            pr_number = $3,
            updated_at = now()
        WHERE id = $1
-         AND current_lease_epoch = $4`,
+         AND current_lease_epoch = $4
+         AND status NOT IN ('cancelled', 'completing', 'completed')`,
       [input.taskId, pr.prUrl, pr.prNumber, input.leaseEpoch],
     );
 

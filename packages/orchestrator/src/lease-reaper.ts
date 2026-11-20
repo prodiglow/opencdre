@@ -77,95 +77,107 @@ export async function reapExpiredLeases(deps: OrchestratorDeps): Promise<number>
 
   for (const claim of claims) {
     try {
-      await killExpiredContainers(
-        deps.sandboxBroker,
-        claim.taskId,
-        claim.expiredLeaseEpoch,
-      );
-    } catch (err) {
-      deps.onError?.(err, `killExpiredContainers(${claim.taskId}, ${claim.expiredLeaseEpoch})`);
-    }
-
-    const decision = await withScopedContext(
-      deps.appPool,
-      { orgId: claim.orgId, squadId: claim.squadId, maxVisibility: 'internal' },
-      async (client) => {
-        const taskRes = await client.query<{
-          id: string;
-          max_attempts: number;
-          status: string;
-          current_lease_epoch: number;
-          requested_by_user_id: string | null;
-          channel_ref: unknown;
-        }>(
-          `SELECT id, max_attempts, status, current_lease_epoch, requested_by_user_id, channel_ref
-           FROM tasks
-           WHERE id = $1
-           FOR UPDATE`,
-          [claim.taskId],
+      try {
+        await killExpiredContainers(
+          deps.sandboxBroker,
+          claim.taskId,
+          claim.expiredLeaseEpoch,
         );
+      } catch (err) {
+        deps.onError?.(err, `killExpiredContainers(${claim.taskId}, ${claim.expiredLeaseEpoch})`);
+      }
 
-        const row = taskRes.rows[0];
-        if (!row) {
-          return { action: 'skip' as const };
-        }
-        if (
-          Number(row.current_lease_epoch) !== claim.nextLeaseEpoch ||
-          row.status === 'cancelled' ||
-          row.status === 'completed'
-        ) {
-          return { action: 'skip' as const };
-        }
+      const decision = await withScopedContext(
+        deps.appPool,
+        { orgId: claim.orgId, squadId: claim.squadId, maxVisibility: 'internal' },
+        async (client) => {
+          const taskRes = await client.query<{
+            id: string;
+            max_attempts: number;
+            status: string;
+            current_lease_epoch: number;
+            requested_by_user_id: string | null;
+            channel_ref: unknown;
+          }>(
+            `SELECT id, max_attempts, status, current_lease_epoch, requested_by_user_id, channel_ref
+             FROM tasks
+             WHERE id = $1
+             FOR UPDATE`,
+            [claim.taskId],
+          );
 
-        const channelRef = parseChannelRef(row.channel_ref);
-        const nextAttemptNo = claim.expiredAttemptNo + 1;
-        const maxAttempts = Number(row.max_attempts);
+          const row = taskRes.rows[0];
+          if (!row) {
+            return { action: 'skip' as const };
+          }
+          if (
+            Number(row.current_lease_epoch) !== claim.nextLeaseEpoch ||
+            row.status === 'cancelled' ||
+            row.status === 'completing' ||
+            row.status === 'completed'
+          ) {
+            return { action: 'skip' as const };
+          }
 
-        if (nextAttemptNo <= maxAttempts) {
-          const maxVisibility = await resolveRetryVisibility(client, {
-            orgId: claim.orgId,
-            squadId: claim.squadId,
-            requestedByUserId: row.requested_by_user_id ?? null,
-            channelRef,
-          });
+          const channelRef = parseChannelRef(row.channel_ref);
+          const nextAttemptNo = claim.expiredAttemptNo + 1;
+          const maxAttempts = Number(row.max_attempts);
+
+          if (nextAttemptNo <= maxAttempts) {
+            const maxVisibility = await resolveRetryVisibility(client, {
+              orgId: claim.orgId,
+              squadId: claim.squadId,
+              requestedByUserId: row.requested_by_user_id ?? null,
+              channelRef,
+            });
+            return {
+              action: 'retry' as const,
+              nextAttemptNo,
+              maxVisibility,
+            };
+          }
+
+          await client.query(
+            `UPDATE tasks
+             SET status = 'failed',
+                 updated_at = now()
+             WHERE id = $1
+               AND current_lease_epoch = $2`,
+            [claim.taskId, claim.nextLeaseEpoch],
+          );
+
           return {
-            action: 'retry' as const,
-            nextAttemptNo,
-            maxVisibility,
+            action: 'fail' as const,
+            maxAttempts,
+            channelRef,
           };
+        },
+      );
+
+      if (decision.action === 'retry') {
+        await deps.boss.send(QUEUE_NAMES.PHASE2_EXEC, {
+          orgId: claim.orgId,
+          squadId: claim.squadId,
+          taskId: claim.taskId,
+          attemptNo: decision.nextAttemptNo,
+          leaseEpoch: claim.nextLeaseEpoch,
+          maxVisibility: decision.maxVisibility,
+        } satisfies Phase2ExecuteJobData);
+      } else if (decision.action === 'fail') {
+        try {
+          await notifyChannelText(
+            deps,
+            decision.channelRef,
+            `Task ${claim.taskId} failed after attempt ${claim.expiredAttemptNo}: execution lease expired and max attempts (${decision.maxAttempts}) reached.`,
+          );
+        } catch (err) {
+          deps.onError?.(err, `reapExpiredLeases notifyChannelText(${claim.taskId})`);
         }
-
-        await client.query(
-          `UPDATE tasks
-           SET status = 'failed',
-               updated_at = now()
-           WHERE id = $1
-             AND current_lease_epoch = $2`,
-          [claim.taskId, claim.nextLeaseEpoch],
-        );
-
-        return {
-          action: 'fail' as const,
-          maxAttempts,
-          channelRef,
-        };
-      },
-    );
-
-    if (decision.action === 'retry') {
-      await deps.boss.send(QUEUE_NAMES.PHASE2_EXEC, {
-        orgId: claim.orgId,
-        squadId: claim.squadId,
-        taskId: claim.taskId,
-        attemptNo: decision.nextAttemptNo,
-        leaseEpoch: claim.nextLeaseEpoch,
-        maxVisibility: decision.maxVisibility,
-      } satisfies Phase2ExecuteJobData);
-    } else if (decision.action === 'fail') {
-      await notifyChannelText(
-        deps,
-        decision.channelRef,
-        `Task ${claim.taskId} failed after attempt ${claim.expiredAttemptNo}: execution lease expired and max attempts (${decision.maxAttempts}) reached.`,
+      }
+    } catch (err) {
+      deps.onError?.(
+        err,
+        `reapExpiredLeases(${claim.taskId}, epoch=${claim.expiredLeaseEpoch}->${claim.nextLeaseEpoch})`,
       );
     }
   }

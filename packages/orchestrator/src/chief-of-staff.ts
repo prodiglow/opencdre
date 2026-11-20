@@ -3,6 +3,7 @@ import {
   proposeMemory,
   rejectMemory,
   type MemoryRecord,
+  type ProposeMemoryInput,
 } from '@opencdre/brain';
 import {
   resolveChannelContext,
@@ -35,6 +36,68 @@ import {
 
 const FILE_EXT_SUFFIX_RE = /\.(ts|tsx|js|jsx|mjs|cjs|css|scss|json|md|html|yml|yaml|sql|py|go|rs)$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ALLOWED_REVISION_STATUSES = new Set(['awaiting_review', 'failed']);
+
+export type ChiefOfStaffDeps = Pick<
+  OrchestratorDeps,
+  | 'appPool'
+  | 'boss'
+  | 'channels'
+  | 'channelAdapter'
+  | 'githubApp'
+  | 'githubClient'
+  | 'githubClientFactory'
+  | 'fetchImpl'
+  | 'defaultRepo'
+  | 'defaultBaseBranch'
+  | 'defaultMaxBudgetMicroUsd'
+  | 'onError'
+> & {
+  enableEmbeddings?: boolean;
+  embeddingModel?: string;
+  tokenProxyUrl?: string;
+  taskTokenPrivateKeyPem?: string;
+};
+
+function buildChiefEmbeddingOptions(deps: ChiefOfStaffDeps, scopeCtx: ScopeContext) {
+  if (
+    !deps.enableEmbeddings ||
+    !deps.tokenProxyUrl ||
+    !deps.taskTokenPrivateKeyPem ||
+    !scopeCtx.squadId
+  ) {
+    return undefined;
+  }
+  return {
+    tokenProxyUrl: deps.tokenProxyUrl,
+    privateKeyPem: deps.taskTokenPrivateKeyPem,
+    orgId: scopeCtx.orgId,
+    squadId: scopeCtx.squadId,
+    ...(deps.embeddingModel ? { model: deps.embeddingModel } : {}),
+    ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+  };
+}
+
+async function proposeMemoryWithFallback(
+  deps: ChiefOfStaffDeps,
+  scopeCtx: ScopeContext,
+  input: Omit<ProposeMemoryInput, 'embeddingOptions'>,
+  errorContext: string,
+): Promise<MemoryRecord> {
+  const embeddingOptions = buildChiefEmbeddingOptions(deps, scopeCtx);
+  if (!embeddingOptions) {
+    return await proposeMemory(deps.appPool, scopeCtx, input);
+  }
+  try {
+    return await proposeMemory(deps.appPool, scopeCtx, {
+      ...input,
+      embeddingOptions,
+    });
+  } catch (err) {
+    deps.onError?.(err, errorContext);
+    return await proposeMemory(deps.appPool, scopeCtx, input);
+  }
+}
 
 function isValidUuid(value: string | undefined): value is string {
   return typeof value === 'string' && UUID_RE.test(value);
@@ -195,7 +258,7 @@ function extractRevisionFeedback(evt: NormalizedCardActionEvent): string {
 }
 
 async function handleInboundMessage(
-  deps: OrchestratorDeps,
+  deps: ChiefOfStaffDeps,
   ctx: ResolvedChannelContext,
   scopeCtx: ScopeContext,
   adapter: ChannelAdapter | undefined,
@@ -215,16 +278,21 @@ async function handleInboundMessage(
   const rememberMatch = /^remember\s+(.+)$/is.exec(cleaned);
   if (rememberMatch?.[1]) {
     const content = rememberMatch[1].trim();
-    const proposed = await proposeMemory(deps.appPool, scopeCtx, {
-      scope: 'squad',
-      visibility: ctx.maxVisibility,
-      trustLevel: 'ai_distilled_unverified',
-      kind: 'brand_rule',
-      title: deriveTaskTitle(content),
-      content,
-      sourceRef: `${evt.provider}:${evt.messageId}`,
-      createdByUserId: ctx.userId,
-    });
+    const proposed = await proposeMemoryWithFallback(
+      deps,
+      scopeCtx,
+      {
+        scope: 'squad',
+        visibility: ctx.maxVisibility,
+        trustLevel: 'ai_distilled_unverified',
+        kind: 'brand_rule',
+        title: deriveTaskTitle(content),
+        content,
+        sourceRef: `${evt.provider}:${evt.messageId}`,
+        createdByUserId: ctx.userId,
+      },
+      `handleInboundMessage.remember proposeMemory(${ctx.squadId})`,
+    );
     await adapter?.postCard(target, buildMemoryProposalCard(proposed));
     return;
   }
@@ -339,7 +407,7 @@ async function handleInboundMessage(
 }
 
 async function handleApproveDispatch(
-  deps: OrchestratorDeps,
+  deps: ChiefOfStaffDeps,
   ctx: ResolvedChannelContext,
   scopeCtx: ScopeContext,
   adapter: ChannelAdapter | undefined,
@@ -407,7 +475,7 @@ async function handleApproveDispatch(
 }
 
 async function handleCancelTask(
-  deps: OrchestratorDeps,
+  deps: ChiefOfStaffDeps,
   scopeCtx: ScopeContext,
   adapter: ChannelAdapter | undefined,
   evt: NormalizedCardActionEvent,
@@ -443,7 +511,7 @@ async function handleCancelTask(
 }
 
 async function handleApprovePr(
-  deps: OrchestratorDeps,
+  deps: ChiefOfStaffDeps,
   ctx: ResolvedChannelContext,
   scopeCtx: ScopeContext,
   adapter: ChannelAdapter | undefined,
@@ -577,7 +645,7 @@ async function handleApprovePr(
 }
 
 async function handleConfirmOrRejectMemory(
-  deps: OrchestratorDeps,
+  deps: ChiefOfStaffDeps,
   ctx: ResolvedChannelContext,
   scopeCtx: ScopeContext,
   adapter: ChannelAdapter | undefined,
@@ -624,7 +692,7 @@ async function handleConfirmOrRejectMemory(
 }
 
 async function handleRevisionSubmit(
-  deps: OrchestratorDeps,
+  deps: ChiefOfStaffDeps,
   ctx: ResolvedChannelContext,
   scopeCtx: ScopeContext,
   adapter: ChannelAdapter | undefined,
@@ -658,9 +726,39 @@ async function handleRevisionSubmit(
     );
 
     const taskRow = taskRes.rows[0];
-    if (!taskRow || taskRow.status === 'cancelled') {
-      return null;
+    if (!taskRow) {
+      return { ok: false as const, reason: 'not_found' as const };
     }
+    if (!ALLOWED_REVISION_STATUSES.has(taskRow.status)) {
+      return { ok: false as const, reason: 'invalid_status' as const, status: taskRow.status };
+    }
+
+    const parsedChannelRef = parseChannelRef(taskRow.channel_ref);
+    let channelRefVisibility: Visibility | undefined = parsedChannelRef?.maxVisibility;
+    if (!channelRefVisibility && parsedChannelRef) {
+      const chRes = await client.query<{ max_visibility: Visibility }>(
+        `SELECT max_visibility
+         FROM channel_bindings
+         WHERE org_id = $1
+           AND squad_id = $2
+           AND provider = $3
+           AND external_channel_id = $4
+         LIMIT 1`,
+        [ctx.orgId, ctx.squadId, parsedChannelRef.provider, parsedChannelRef.externalChannelId],
+      );
+      if (chRes.rows[0]?.max_visibility === 'contractor_safe') {
+        channelRefVisibility = 'contractor_safe';
+      }
+    }
+    const effectiveMaxVisibility: Visibility =
+      channelRefVisibility === 'contractor_safe' || ctx.maxVisibility === 'contractor_safe'
+        ? 'contractor_safe'
+        : 'internal';
+
+    const nextChannelRef =
+      parsedChannelRef && effectiveMaxVisibility === 'contractor_safe'
+        ? { ...parsedChannelRef, maxVisibility: 'contractor_safe' as const }
+        : parsedChannelRef;
 
     const attemptMaxRes = await client.query<{ max_attempt_no: number }>(
       `SELECT COALESCE(MAX(attempt_no), 0)::int AS max_attempt_no
@@ -689,23 +787,36 @@ async function handleRevisionSubmit(
            status = $3,
            current_lease_epoch = current_lease_epoch + 1,
            max_attempts = GREATEST(max_attempts, $4),
+           channel_ref = COALESCE($5::jsonb, channel_ref),
            updated_at = now()
        WHERE id = $1
        RETURNING current_lease_epoch`,
-      [taskId, updatedPrompt, nextStatus, nextAttemptNo],
+      [
+        taskId,
+        updatedPrompt,
+        nextStatus,
+        nextAttemptNo,
+        nextChannelRef ? JSON.stringify(nextChannelRef) : null,
+      ],
     );
 
     const newEpoch = Number(updateRes.rows[0]!.current_lease_epoch);
     return {
+      ok: true as const,
       nextAttemptNo,
       newEpoch,
       hasPlan,
-      channelRef: parseChannelRef(taskRow.channel_ref),
+      effectiveMaxVisibility,
+      channelRef: nextChannelRef,
     };
   });
 
-  if (!dispatchInfo) {
-    await adapter?.postText(buildTargetFromEvent(evt), `Task ${taskId} was not found or is cancelled.`);
+  if (!dispatchInfo.ok) {
+    const msg =
+      dispatchInfo.reason === 'not_found'
+        ? `Task ${taskId} was not found.`
+        : `Task ${taskId} cannot be revised while in status "${dispatchInfo.status}".`;
+    await adapter?.postText(buildTargetFromEvent(evt), msg);
     return;
   }
 
@@ -717,7 +828,7 @@ async function handleRevisionSubmit(
       taskId,
       attemptNo: dispatchInfo.nextAttemptNo,
       leaseEpoch: dispatchInfo.newEpoch,
-      maxVisibility: ctx.maxVisibility,
+      maxVisibility: dispatchInfo.effectiveMaxVisibility,
       revisionFeedback: feedback,
     } satisfies Phase2ExecuteJobData);
   } else {
@@ -726,25 +837,34 @@ async function handleRevisionSubmit(
       squadId: ctx.squadId,
       taskId,
       leaseEpoch: dispatchInfo.newEpoch,
-      maxVisibility: ctx.maxVisibility,
+      maxVisibility: dispatchInfo.effectiveMaxVisibility,
       attemptNo: dispatchInfo.nextAttemptNo,
       revisionFeedback: feedback,
       requestedByUserId: ctx.userId,
     } satisfies Phase1PlanJobData);
   }
 
+  const memoryScopeCtx: ScopeContext = {
+    ...scopeCtx,
+    maxVisibility: dispatchInfo.effectiveMaxVisibility,
+  };
   let proposed: MemoryRecord | null = null;
   try {
-    proposed = await proposeMemory(deps.appPool, scopeCtx, {
-      scope: 'squad',
-      visibility: ctx.maxVisibility,
-      trustLevel: 'ai_distilled_unverified',
-      kind: 'brand_rule',
-      title: `Revision rule for task ${taskId}`,
-      content: feedback,
-      sourceRef: `task:${taskId}`,
-      createdByUserId: ctx.userId,
-    });
+    proposed = await proposeMemoryWithFallback(
+      deps,
+      memoryScopeCtx,
+      {
+        scope: 'squad',
+        visibility: dispatchInfo.effectiveMaxVisibility,
+        trustLevel: 'ai_distilled_unverified',
+        kind: 'brand_rule',
+        title: `Revision rule for task ${taskId}`,
+        content: feedback,
+        sourceRef: `task:${taskId}`,
+        createdByUserId: ctx.userId,
+      },
+      `handleRevisionSubmit proposeMemory(${taskId})`,
+    );
   } catch (err) {
     deps.onError?.(err, `handleRevisionSubmit proposeMemory(${taskId})`);
   }
@@ -767,7 +887,7 @@ async function handleRevisionSubmit(
  * blocks unbound or revoked users cleanly, and routes messages + interactive card actions.
  */
 export async function handleInboundEvent(
-  deps: OrchestratorDeps,
+  deps: ChiefOfStaffDeps,
   evt: NormalizedChannelEvent,
 ): Promise<void> {
   const ctx = await resolveChannelContext(deps.appPool, {

@@ -8,7 +8,7 @@ import { decryptSecret } from '@opencdre/crypto';
 import { resolveChannelContext } from '@opencdre/db';
 import { createTestDb, type TestDb } from '@opencdre/db/testing';
 import { afterEach, describe, expect, it } from 'vitest';
-import { runAdminCli, type AdminCliDeps } from '../src/index.js';
+import { runAdminCli, nodeApprove, nodeMintToken, type AdminCliDeps } from '../src/index.js';
 
 function makeKeyring() {
   const activeKeyId = 'vault-k1';
@@ -829,5 +829,87 @@ describe('@opencdre/admin-cli', () => {
     )) as { nodeId: string; revokedAt: string | null };
     expect(revoked.nodeId).toBe(nodeId);
     expect(revoked.revokedAt).toBeTruthy();
+  });
+
+  it('Important #8: nodeApprove rejects cross-org squads and nodeMintToken dedupes duplicate squad UUIDs', async () => {
+    const db = await createTestDb({ migrate: true });
+    activeDbs.push(db);
+    const { deps } = makeDeps(db);
+
+    const orgA = (await runAdminCli(['org', 'init', '--name', 'Org A'], deps)) as { id: string };
+    const orgB = (await runAdminCli(['org', 'init', '--name', 'Org B'], deps)) as { id: string };
+    const squadA = (await runAdminCli(
+      ['squad', 'create', '--org', orgA.id, '--name', 'Squad A'],
+      deps,
+    )) as { id: string };
+    const squadB = (await runAdminCli(
+      ['squad', 'create', '--org', orgB.id, '--name', 'Squad B'],
+      deps,
+    )) as { id: string };
+
+    const ownerA = (await runAdminCli(
+      [
+        'user',
+        'bind',
+        '--squad',
+        squadA.id,
+        '--email',
+        'owner@orga.dev',
+        '--provider',
+        'google_chat',
+        '--external-id',
+        'users/owner-a',
+        '--tier',
+        'internal',
+        '--role',
+        'admin',
+      ],
+      deps,
+    )) as { userId: string };
+
+    // Programmatic duplicate squad UUIDs (including uppercase variant) must dedupe & succeed
+    const minted = await nodeMintToken(deps, {
+      orgId: orgA.id,
+      owner: ownerA.userId,
+      allowedSquadIds: [squadA.id, squadA.id.toUpperCase()],
+      trustTier: 'fte_device',
+    });
+    expect(minted.allowedSquadIds).toEqual([squadA.id]);
+
+    const nodeId = `node-${randomUUID().slice(0, 8)}`;
+    await db.adminPool.query(
+      `INSERT INTO runner_nodes (node_id, org_id, owner_user_id, trust_tier, allowed_squad_ids, capabilities, auth_mode)
+       VALUES ($1, $2, $3, 'fte_device', $4::uuid[], ARRAY['claude'], 'local_quota')`,
+      [nodeId, orgA.id, ownerA.userId, [squadA.id]],
+    );
+
+    // nodeApprove must reject squad belonging to orgB
+    await expect(
+      nodeApprove(deps, {
+        orgId: orgA.id,
+        node: nodeId,
+        allowedSquadIds: [squadA.id, squadB.id],
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('Important #9: db migrate runs migrations idempotently via runAdminCli', async () => {
+    const db = await createTestDb({ migrate: false });
+    activeDbs.push(db);
+    const { deps } = makeDeps(db);
+
+    const first = (await runAdminCli(['db', 'migrate'], deps)) as {
+      applied: string[];
+      appliedCount: number;
+    };
+    expect(first.appliedCount).toBeGreaterThanOrEqual(4);
+    expect(first.applied).toContain('001_identity_rls.sql');
+    expect(first.applied).toContain('004_token_proxy_ledger.sql');
+
+    const second = (await runAdminCli(['db', 'migrate'], deps)) as {
+      applied: string[];
+      appliedCount: number;
+    };
+    expect(second).toEqual({ applied: [], appliedCount: 0 });
   });
 });

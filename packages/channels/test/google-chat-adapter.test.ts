@@ -506,4 +506,45 @@ describe('@opencdre/channels Google Chat adapter', () => {
     expect(calls[1]?.method).toBe('PATCH');
     expect(calls[1]?.url).toContain('/spaces/AAAA1111/messages/POSTED-1?updateMask=cardsV2');
   });
+
+  it('Important #10: attaches AbortSignal and aborts hung Google Chat OAuth/REST/upload fetches', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const hangingFetch: typeof fetch = (_input, init) => {
+      signals.push(init?.signal ?? undefined);
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(init.signal?.reason ?? new Error('Aborted')),
+          { once: true },
+        );
+      });
+    };
+
+    const saJson = makeFakeServiceAccountJson();
+    const adapter = createGoogleChatAdapter({
+      serviceAccountJson: saJson,
+      fetchImpl: hangingFetch,
+      requestTimeoutMs: 25,
+    });
+
+    await expect(adapter.postText({ externalChannelId: 'spaces/AAAA1111' }, 'hi')).rejects.toThrow();
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+
+    await expect(
+      uploadGoogleChatAttachment(
+        {
+          serviceAccountJson: saJson,
+          fetchImpl: hangingFetch,
+          requestTimeoutMs: 25,
+        },
+        {
+          spaceName: 'spaces/AAAA1111',
+          filename: 'preview.png',
+          contentType: 'image/png',
+          bytes: Buffer.from('png'),
+        },
+      ),
+    ).rejects.toThrow();
+    expect(signals[1]).toBeInstanceOf(AbortSignal);
+  });
 });

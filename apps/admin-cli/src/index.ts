@@ -3,6 +3,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createPools } from '@opencdre/db';
 import { handleChannelCommand, channelBind, type ChannelBindResult } from './commands/channel.js';
+import { handleDbCommand, dbMigrate, type DbMigrateResult } from './commands/db.js';
 import { handleKeyCommand, keyAdd, type KeyAddResult } from './commands/key.js';
 import {
   handleMemoryCommand,
@@ -41,6 +42,7 @@ export {
   AdminCliSecurityError,
   AdminCliUsageError,
   channelBind,
+  dbMigrate,
   keyAdd,
   memoryConfirm,
   memoryList,
@@ -54,6 +56,7 @@ export {
   userBind,
   type AdminCliDeps,
   type ChannelBindResult,
+  type DbMigrateResult,
   type KeyAddResult,
   type MintNodeTokenResult,
   type NodeStatusResult,
@@ -69,6 +72,7 @@ export {
 const HELP_TEXT = `opencdre-admin — OpenCadre Control Plane Administration CLI
 
 Commands:
+  db migrate
   org init --name <name> [--slug <slug>]
   squad create --org <id> --name <name>
   user bind --squad <id> --email <email> --provider <google_chat|microsoft_teams> --external-id <id> --tier <internal|contractor> [--role <admin|approver|member>] [--display-name <name>]
@@ -97,6 +101,9 @@ export async function runAdminCli(argv: string[], deps: AdminCliDeps): Promise<u
   let result: unknown;
 
   switch (group) {
+    case 'db':
+      result = await handleDbCommand(subcommand, rest, deps);
+      break;
     case 'org':
       result = await handleOrgCommand(subcommand, rest, deps);
       break;
