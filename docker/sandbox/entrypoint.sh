@@ -12,7 +12,11 @@ export ANTHROPIC_AUTH_TOKEN="${OPENCDRE_TASK_TOKEN}"
 export OPENAI_BASE_URL="${proxy_base}/v1"
 export OPENAI_API_KEY="${OPENCDRE_TASK_TOKEN}"
 
-export HOME="${HOME:-/home/sandbox}"
+if [ -z "${HOME:-}" ] || [ "${HOME}" = "/home/node" ]; then
+  export HOME="/home/sandbox"
+else
+  export HOME
+fi
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
 export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"

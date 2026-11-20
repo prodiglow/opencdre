@@ -13,6 +13,7 @@ RUN mkdir -p /workspace /home/sandbox \
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
+ENV HOME=/home/sandbox
 WORKDIR /workspace
 USER 1000:1000
 
