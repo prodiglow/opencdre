@@ -1295,4 +1295,334 @@ describe('@opencdre/orchestrator', () => {
     },
     30_000,
   );
+
+  it(
+    'revision submit still dispatches Phase 2 job even if Chat postCard throws transiently',
+    async () => {
+      const { db, orgId, squadId, approverUserId, channelId } = await seedBaseWorkspace();
+      const boss = new FakeJobQueue();
+      const adapter = createFakeChannelAdapter();
+      adapter.postCard = vi.fn(async () => {
+        throw new Error('Chat API 503 unavailable');
+      });
+      const capturedErrors: string[] = [];
+      const deps = createNoopDeps(db, boss, adapter, {
+        onError: (err, ctx) => {
+          capturedErrors.push(`${ctx}: ${err instanceof Error ? err.message : String(err)}`);
+        },
+      });
+
+      const taskId = randomUUID();
+      await db.adminPool.query(
+        `INSERT INTO tasks (
+           id, org_id, squad_id, skill_name, requested_by_user_id, title, prompt, repo, base_branch,
+           status, current_lease_epoch, max_attempts, max_budget_micro_usd, plan_json, channel_ref
+         ) VALUES (
+           $1, $2, $3, 'web-dev', $4, 'Flaky card task', 'Initial prompt', 'acme/webapp', 'main',
+           'awaiting_review', 1, 2, 2000000, $5::jsonb, $6::jsonb
+         )`,
+        [
+          taskId,
+          orgId,
+          squadId,
+          approverUserId,
+          JSON.stringify({
+            schema_version: '1.0',
+            task_id: taskId,
+            skill_name: 'web-dev',
+            summary: 'Initial plan',
+            repo: 'acme/webapp',
+            base_branch: 'main',
+            steps: [{ id: 's1', title: 'Init', description: 'Init step' }],
+            verification_commands: ['pnpm test'],
+            estimated_cost_micro_usd: 100000,
+            created_at: new Date().toISOString(),
+          }),
+          JSON.stringify({
+            provider: 'google_chat',
+            externalChannelId: channelId,
+            threadId: `${channelId}/threads/flaky`,
+            maxVisibility: 'internal',
+          }),
+        ],
+      );
+
+      await handleInboundEvent(deps, {
+        kind: 'card_action',
+        provider: 'google_chat',
+        externalChannelId: channelId,
+        externalUserId: 'users/approver-1',
+        threadId: `${channelId}/threads/flaky`,
+        messageId: `${channelId}/messages/rev-flaky`,
+        actionName: 'submit_revision_dialog',
+        parameters: { taskId },
+        formInputs: { revision_feedback: ['use crisp border'] },
+        isDm: false,
+        receivedAt: new Date().toISOString(),
+      });
+
+      const phase2Jobs = boss.jobsFor<Phase2ExecuteJobData>(QUEUE_NAMES.PHASE2_EXEC);
+      expect(phase2Jobs).toHaveLength(1);
+      expect(phase2Jobs[0]?.data).toMatchObject({
+        taskId,
+        attemptNo: 1,
+        leaseEpoch: 2,
+        revisionFeedback: 'use crisp border',
+      });
+      expect(capturedErrors.some((e) => e.includes('postCard'))).toBe(true);
+    },
+    20_000,
+  );
+
+  it(
+    'cancellation mid-Phase-1 increments lease epoch and prevents in-flight Phase 1 from enqueuing Phase 2',
+    async () => {
+      const { db, orgId, squadId, approverUserId, channelId } = await seedBaseWorkspace();
+      const boss = new FakeJobQueue();
+      const adapter = createFakeChannelAdapter();
+
+      const taskId = randomUUID();
+      await db.adminPool.query(
+        `INSERT INTO tasks (
+           id, org_id, squad_id, skill_name, requested_by_user_id, title, prompt, repo, base_branch,
+           status, current_lease_epoch, max_attempts, max_budget_micro_usd, channel_ref
+         ) VALUES (
+           $1, $2, $3, 'web-dev', $4, 'Cancel race task', 'Fix layout', 'acme/webapp', 'main',
+           'planning', 1, 2, 2000000, $5::jsonb
+         )`,
+        [
+          taskId,
+          orgId,
+          squadId,
+          approverUserId,
+          JSON.stringify({
+            provider: 'google_chat',
+            externalChannelId: channelId,
+            threadId: `${channelId}/threads/cancel-race`,
+            maxVisibility: 'internal',
+          }),
+        ],
+      );
+
+      const deps = createNoopDeps(db, boss, adapter, {
+        fetchImpl: async () => {
+          // Simulate user clicking cancel while Phase 1 LLM call is in flight
+          await handleInboundEvent(deps, {
+            kind: 'card_action',
+            provider: 'google_chat',
+            externalChannelId: channelId,
+            externalUserId: 'users/approver-1',
+            threadId: `${channelId}/threads/cancel-race`,
+            messageId: `${channelId}/messages/cancel-btn`,
+            actionName: 'cancel_task',
+            parameters: { taskId },
+            formInputs: {},
+            isDm: false,
+            receivedAt: new Date().toISOString(),
+          });
+
+          const plan: TaskPlan = {
+            schema_version: '1.0',
+            task_id: taskId,
+            skill_name: 'web-dev',
+            summary: 'Should not persist',
+            repo: 'acme/webapp',
+            base_branch: 'main',
+            steps: [{ id: 's1', title: 'Step', description: 'Step desc' }],
+            verification_commands: ['pnpm test'],
+            estimated_cost_micro_usd: 100000,
+            memory_ids_used: [],
+            created_at: new Date().toISOString(),
+          };
+          return new Response(
+            JSON.stringify({
+              id: 'chatcmpl-cancel',
+              object: 'chat.completion',
+              model: 'balanced',
+              choices: [
+                {
+                  index: 0,
+                  message: { role: 'assistant', content: JSON.stringify(plan) },
+                  finish_reason: 'stop',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+
+      const result = await runTaskPhase1Plan(deps, {
+        orgId,
+        squadId,
+        taskId,
+        leaseEpoch: 1,
+        maxVisibility: 'internal',
+        attemptNo: 1,
+      });
+
+      expect(result).toBeNull();
+      expect(boss.jobsFor(QUEUE_NAMES.PHASE2_EXEC)).toHaveLength(0);
+
+      const row = await db.adminPool.query<{
+        status: string;
+        current_lease_epoch: number;
+        plan_json: unknown;
+      }>('SELECT status, current_lease_epoch, plan_json FROM tasks WHERE id = $1', [taskId]);
+      expect(row.rows[0]).toEqual({
+        status: 'cancelled',
+        current_lease_epoch: 2,
+        plan_json: null,
+      });
+    },
+    20_000,
+  );
+
+  it(
+    'approve_pr gates strictly on awaiting_review and blocks stale mid-revision or concurrent double clicks',
+    async () => {
+      const { db, orgId, squadId, approverUserId, channelId } = await seedBaseWorkspace();
+      const boss = new FakeJobQueue();
+      const adapter = createFakeChannelAdapter();
+      const markReadySpy = vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      const ghMock: GitHubClient = {
+        promoteBranch: vi.fn(async () => {}),
+        findOpenPullRequest: vi.fn(async () => null),
+        createPullRequest: vi.fn(async () => ({
+          prNumber: 91,
+          prUrl: 'https://github.com/acme/webapp/pull/91',
+        })),
+        updatePullRequest: vi.fn(async () => ({
+          prNumber: 91,
+          prUrl: 'https://github.com/acme/webapp/pull/91',
+        })),
+        listStatusesAndDeployments: vi.fn(async () => ({
+          targetUrls: [],
+          deploymentEnvironmentUrls: [],
+        })),
+        getPullRequestNodeId: vi.fn(async () => 'PR_node_91'),
+        markPullRequestReadyForReview: markReadySpy,
+      };
+      const deps = createNoopDeps(db, boss, adapter, { githubClient: ghMock });
+
+      const runningTaskId = randomUUID();
+      const reviewTaskId = randomUUID();
+      await db.adminPool.query(
+        `INSERT INTO tasks (
+           id, org_id, squad_id, skill_name, requested_by_user_id, title, prompt, repo, base_branch,
+           status, current_lease_epoch, max_attempts, max_budget_micro_usd, pr_number, pr_url
+         ) VALUES
+           ($1, $3, $4, 'web-dev', $5, 'Running revision', 'Mid-revision', 'acme/webapp', 'main', 'running', 2, 2, 2000000, 90, 'https://github.com/acme/webapp/pull/90'),
+           ($2, $3, $4, 'web-dev', $5, 'Awaiting review', 'Ready PR', 'acme/webapp', 'main', 'awaiting_review', 1, 2, 2000000, 91, 'https://github.com/acme/webapp/pull/91')`,
+        [runningTaskId, reviewTaskId, orgId, squadId, approverUserId],
+      );
+
+      // 1. Clicking approve_pr while task is currently in 'running' (mid-revision) makes zero markPrReadyForReview calls
+      await handleInboundEvent(deps, {
+        kind: 'card_action',
+        provider: 'google_chat',
+        externalChannelId: channelId,
+        externalUserId: 'users/approver-1',
+        messageId: `${channelId}/messages/stale-pr-approve`,
+        actionName: 'approve_pr',
+        parameters: { taskId: runningTaskId },
+        formInputs: {},
+        isDm: false,
+        receivedAt: new Date().toISOString(),
+      });
+      expect(markReadySpy).not.toHaveBeenCalled();
+
+      const runningCheck = await db.adminPool.query<{ status: string }>(
+        'SELECT status FROM tasks WHERE id = $1',
+        [runningTaskId],
+      );
+      expect(runningCheck.rows[0]?.status).toBe('running');
+
+      // 2. Concurrent approve_pr double-clicks on awaiting_review execute markPullRequestReadyForReview strictly once
+      await Promise.all([
+        handleInboundEvent(deps, {
+          kind: 'card_action',
+          provider: 'google_chat',
+          externalChannelId: channelId,
+          externalUserId: 'users/approver-1',
+          messageId: `${channelId}/messages/approve-91-a`,
+          actionName: 'approve_pr',
+          parameters: { taskId: reviewTaskId },
+          formInputs: {},
+          isDm: false,
+          receivedAt: new Date().toISOString(),
+        }),
+        handleInboundEvent(deps, {
+          kind: 'card_action',
+          provider: 'google_chat',
+          externalChannelId: channelId,
+          externalUserId: 'users/approver-1',
+          messageId: `${channelId}/messages/approve-91-b`,
+          actionName: 'approve_pr',
+          parameters: { taskId: reviewTaskId },
+          formInputs: {},
+          isDm: false,
+          receivedAt: new Date().toISOString(),
+        }),
+      ]);
+      expect(markReadySpy).toHaveBeenCalledTimes(1);
+      const completedCheck = await db.adminPool.query<{ status: string }>(
+        'SELECT status FROM tasks WHERE id = $1',
+        [reviewTaskId],
+      );
+      expect(completedCheck.rows[0]?.status).toBe('completed');
+    },
+    20_000,
+  );
+
+  it(
+    'approve_dispatch clamps contractor-authored task to contractor_safe even when approved by internal approver',
+    async () => {
+      const { db, orgId, squadId, channelId } = await seedBaseWorkspace({
+        channelVisibility: 'internal',
+      });
+      const boss = new FakeJobQueue();
+      const adapter = createFakeChannelAdapter();
+      const deps = createNoopDeps(db, boss, adapter);
+
+      // 1. Contractor posts message in mixed-tier 'internal' room -> stored channel_ref.maxVisibility is 'contractor_safe'
+      await handleInboundEvent(deps, {
+        kind: 'message',
+        provider: 'google_chat',
+        externalChannelId: channelId,
+        externalUserId: 'users/contractor-1',
+        messageId: `${channelId}/messages/contractor-req`,
+        text: '@chief Build landing widget in acme/webapp',
+        isDm: false,
+        isMention: true,
+        receivedAt: new Date().toISOString(),
+      });
+
+      const confirmCard = adapter.postedCards[0]!;
+      const taskId = confirmCard.card.buttons!.find((b) => b.actionName === 'approve_dispatch')!
+        .parameters!['taskId']!;
+
+      // 2. Internal approver clicks approve_dispatch -> Phase 1 job MUST stay clamped to 'contractor_safe'
+      await handleInboundEvent(deps, {
+        kind: 'card_action',
+        provider: 'google_chat',
+        externalChannelId: channelId,
+        externalUserId: 'users/approver-1',
+        threadId: confirmCard.ref.threadId,
+        messageId: confirmCard.ref.messageId,
+        actionName: 'approve_dispatch',
+        parameters: { taskId },
+        formInputs: {},
+        isDm: false,
+        receivedAt: new Date().toISOString(),
+      });
+
+      const phase1Jobs = boss.jobsFor<Phase1PlanJobData>(QUEUE_NAMES.PHASE1_PLAN);
+      expect(phase1Jobs).toHaveLength(1);
+      expect(phase1Jobs[0]?.data.maxVisibility).toBe('contractor_safe');
+    },
+    20_000,
+  );
 });

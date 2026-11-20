@@ -9,6 +9,7 @@ import {
   withScopedContext,
   type ResolvedChannelContext,
   type ScopeContext,
+  type Visibility,
 } from '@opencdre/db';
 import { markPrReadyForReview } from '@opencdre/github';
 import type {
@@ -356,6 +357,7 @@ async function handleApproveDispatch(
       repo: string | null;
       base_branch: string | null;
       current_lease_epoch: number;
+      channel_ref: unknown;
     }>(
       `UPDATE tasks
        SET status = 'planning',
@@ -363,7 +365,7 @@ async function handleApproveDispatch(
            updated_at = now()
        WHERE id = $1
          AND status = 'awaiting_confirmation'
-       RETURNING id, title, repo, base_branch, current_lease_epoch`,
+       RETURNING id, title, repo, base_branch, current_lease_epoch, channel_ref`,
       [taskId],
     );
     return res.rows[0] ?? null;
@@ -374,13 +376,20 @@ async function handleApproveDispatch(
     return;
   }
 
+  const storedChannelRef = parseChannelRef(claimed.channel_ref);
+  const effectiveMaxVisibility: Visibility =
+    storedChannelRef?.maxVisibility === 'contractor_safe' ||
+    ctx.maxVisibility === 'contractor_safe'
+      ? 'contractor_safe'
+      : 'internal';
+
   const leaseEpoch = Number(claimed.current_lease_epoch);
   await deps.boss.send(QUEUE_NAMES.PHASE1_PLAN, {
     orgId: ctx.orgId,
     squadId: ctx.squadId,
     taskId: String(claimed.id),
     leaseEpoch,
-    maxVisibility: ctx.maxVisibility,
+    maxVisibility: effectiveMaxVisibility,
     attemptNo: 1,
     requestedByUserId: ctx.userId,
   } satisfies Phase1PlanJobData);
@@ -412,6 +421,7 @@ async function handleCancelTask(
     const res = await client.query<{ id: string; title: string | null }>(
       `UPDATE tasks
        SET status = 'cancelled',
+           current_lease_epoch = current_lease_epoch + 1,
            updated_at = now()
        WHERE id = $1
          AND status IN ('awaiting_confirmation', 'planning')
@@ -452,7 +462,7 @@ async function handleApprovePr(
     return;
   }
 
-  const taskRow = await withScopedContext(deps.appPool, scopeCtx, async (client) => {
+  const claimResult = await withScopedContext(deps.appPool, scopeCtx, async (client) => {
     const res = await client.query<{
       id: string;
       title: string | null;
@@ -464,13 +474,44 @@ async function handleApprovePr(
     }>(
       `SELECT id, title, repo, base_branch, pr_number, pr_url, status
        FROM tasks
-       WHERE id = $1`,
+       WHERE id = $1
+       FOR UPDATE`,
       [taskId],
     );
-    return res.rows[0] ?? null;
+    const row = res.rows[0];
+    if (!row) {
+      return { kind: 'missing' as const };
+    }
+    if (row.status !== 'awaiting_review') {
+      return { kind: 'not_awaiting_review' as const, status: row.status };
+    }
+    if (!row.repo || row.pr_number === null || row.pr_number === undefined) {
+      return { kind: 'missing_pr' as const };
+    }
+
+    await client.query(
+      `UPDATE tasks
+       SET status = 'completing',
+           updated_at = now()
+       WHERE id = $1
+         AND status = 'awaiting_review'`,
+      [taskId],
+    );
+
+    return {
+      kind: 'claimed' as const,
+      task: {
+        id: String(row.id),
+        title: row.title,
+        repo: row.repo,
+        baseBranch: row.base_branch,
+        prNumber: Number(row.pr_number),
+        prUrl: row.pr_url,
+      },
+    };
   });
 
-  if (!taskRow || !taskRow.repo || taskRow.pr_number === null || taskRow.pr_number === undefined) {
+  if (claimResult.kind === 'missing' || claimResult.kind === 'missing_pr') {
     await adapter?.postText(
       buildTargetFromEvent(evt),
       `Cannot approve PR: task ${taskId} does not have an open pull request.`,
@@ -478,31 +519,59 @@ async function handleApprovePr(
     return;
   }
 
-  const gh = await resolveGitHubClient(deps, taskRow.repo);
-  await markPrReadyForReview(gh, {
-    repo: taskRow.repo,
-    prNumber: Number(taskRow.pr_number),
-  });
+  if (claimResult.kind === 'not_awaiting_review') {
+    if (claimResult.status !== 'completing' && claimResult.status !== 'completed') {
+      await adapter?.postText(
+        buildTargetFromEvent(evt),
+        `Cannot approve PR: task ${taskId} is currently in status "${claimResult.status}".`,
+      );
+    }
+    return;
+  }
+
+  const taskRow = claimResult.task;
+  try {
+    const gh = await resolveGitHubClient(deps, taskRow.repo);
+    await markPrReadyForReview(gh, {
+      repo: taskRow.repo,
+      prNumber: taskRow.prNumber,
+    });
+  } catch (err) {
+    await withScopedContext(deps.appPool, scopeCtx, async (client) => {
+      await client.query(
+        `UPDATE tasks
+         SET status = 'awaiting_review',
+             updated_at = now()
+         WHERE id = $1
+           AND status = 'completing'`,
+        [taskId],
+      );
+    }).catch((revertErr) => {
+      deps.onError?.(revertErr, `handleApprovePr revert(${taskId})`);
+    });
+    throw err;
+  }
 
   await withScopedContext(deps.appPool, scopeCtx, async (client) => {
     await client.query(
       `UPDATE tasks
        SET status = 'completed',
            updated_at = now()
-       WHERE id = $1`,
+       WHERE id = $1
+         AND status = 'completing'`,
       [taskId],
     );
   });
 
   await postOrUpdateCard(adapter, evt, {
     title: taskRow.title
-      ? `${taskRow.title} — PR #${taskRow.pr_number} Ready for Review`
-      : `PR #${taskRow.pr_number} Ready for Review`,
-    subtitle: `${taskRow.repo} (${taskRow.base_branch ?? 'main'})`,
-    bodyMarkdown: `Draft PR #${taskRow.pr_number} marked **Ready for Review** (never auto-merged).`,
+      ? `${taskRow.title} — PR #${taskRow.prNumber} Ready for Review`
+      : `PR #${taskRow.prNumber} Ready for Review`,
+    subtitle: `${taskRow.repo} (${taskRow.baseBranch ?? 'main'})`,
+    bodyMarkdown: `Draft PR #${taskRow.prNumber} marked **Ready for Review** (never auto-merged).`,
     statusBadge: 'READY_FOR_REVIEW',
-    links: taskRow.pr_url
-      ? [{ label: `PR #${taskRow.pr_number}`, url: taskRow.pr_url }]
+    links: taskRow.prUrl
+      ? [{ label: `PR #${taskRow.prNumber}`, url: taskRow.prUrl }]
       : undefined,
   });
 }
@@ -640,22 +709,7 @@ async function handleRevisionSubmit(
     return;
   }
 
-  const proposed = await proposeMemory(deps.appPool, scopeCtx, {
-    scope: 'squad',
-    visibility: ctx.maxVisibility,
-    trustLevel: 'ai_distilled_unverified',
-    kind: 'brand_rule',
-    title: `Revision rule for task ${taskId}`,
-    content: feedback,
-    sourceRef: `task:${taskId}`,
-    createdByUserId: ctx.userId,
-  });
-
-  const cardTarget = dispatchInfo.channelRef
-    ? channelTargetFromRef(dispatchInfo.channelRef)
-    : buildTargetFromEvent(evt);
-  await adapter?.postCard(cardTarget, buildMemoryProposalCard(proposed, taskId));
-
+  // Enqueue the revision job immediately after committing tasks so external memory/chat API flakes cannot strand dispatch.
   if (dispatchInfo.hasPlan) {
     await deps.boss.send(QUEUE_NAMES.PHASE2_EXEC, {
       orgId: ctx.orgId,
@@ -677,6 +731,33 @@ async function handleRevisionSubmit(
       revisionFeedback: feedback,
       requestedByUserId: ctx.userId,
     } satisfies Phase1PlanJobData);
+  }
+
+  let proposed: MemoryRecord | null = null;
+  try {
+    proposed = await proposeMemory(deps.appPool, scopeCtx, {
+      scope: 'squad',
+      visibility: ctx.maxVisibility,
+      trustLevel: 'ai_distilled_unverified',
+      kind: 'brand_rule',
+      title: `Revision rule for task ${taskId}`,
+      content: feedback,
+      sourceRef: `task:${taskId}`,
+      createdByUserId: ctx.userId,
+    });
+  } catch (err) {
+    deps.onError?.(err, `handleRevisionSubmit proposeMemory(${taskId})`);
+  }
+
+  if (proposed && adapter) {
+    const cardTarget = dispatchInfo.channelRef
+      ? channelTargetFromRef(dispatchInfo.channelRef)
+      : buildTargetFromEvent(evt);
+    try {
+      await adapter.postCard(cardTarget, buildMemoryProposalCard(proposed, taskId));
+    } catch (err) {
+      deps.onError?.(err, `handleRevisionSubmit postCard(${taskId})`);
+    }
   }
 }
 

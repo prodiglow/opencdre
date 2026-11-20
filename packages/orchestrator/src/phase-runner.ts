@@ -586,6 +586,7 @@ export async function runTaskPhase1Plan(
            updated_at = now()
        WHERE id = $1
          AND current_lease_epoch = $3
+         AND status = 'planning'
        RETURNING id`,
       [job.taskId, JSON.stringify(checkedPlan.data), job.leaseEpoch],
     );
@@ -1060,16 +1061,23 @@ export async function runTaskPhase3Publish(
     throw err;
   }
 
-  await withScopedContext(deps.appPool, scopeCtx, async (client) => {
-    await client.query(
+  const updated = await withScopedContext(deps.appPool, scopeCtx, async (client) => {
+    const res = await client.query<{ id: string }>(
       `UPDATE tasks
        SET status = 'awaiting_review',
            updated_at = now()
        WHERE id = $1
-         AND current_lease_epoch = $2`,
+         AND current_lease_epoch = $2
+         AND status <> 'cancelled'
+       RETURNING id`,
       [job.taskId, job.leaseEpoch],
     );
+    return (res.rowCount ?? 0) === 1;
   });
+
+  if (!updated) {
+    return { status: 'stale_lease' };
+  }
 
   if (task.channelRef) {
     const adapter = resolveChannelAdapter(deps, task.channelRef.provider);
