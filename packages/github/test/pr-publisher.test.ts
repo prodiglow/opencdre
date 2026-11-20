@@ -456,4 +456,63 @@ describe('@opencdre/github Fenced Publisher & Bundle Inspector', () => {
       'https://deploy-preview-42--acme.netlify.app',
     ]);
   });
+
+  it('test_bundle_publisher_rejects_sub_dot_git_and_workflow_rename', async () => {
+    expect(isForbiddenPath('sub/.git', true)).toBe(true);
+    expect(isForbiddenPath('a/b/.git', false)).toBe(true);
+
+    const root = await mkdtemp(join(tmpdir(), 'opencdre-gh-rename-'));
+    tempDirs.push(root);
+
+    const bareRepoDir = join(root, 'origin.git');
+    const seedDir = join(root, 'seed');
+    const workDir = join(root, 'work');
+    const bundlePath = join(root, 'rename.bundle');
+
+    await runGit(root, ['init', '--bare', '--initial-branch=main', bareRepoDir]);
+    await runGit(root, ['clone', bareRepoDir, seedDir]);
+    await mkdir(join(seedDir, '.github', 'workflows'), { recursive: true });
+    await writeFile(
+      join(seedDir, '.github', 'workflows', 'ci.yml'),
+      'name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n',
+      'utf8',
+    );
+    await runGit(seedDir, ['add', '-A']);
+    await runGit(seedDir, ['commit', '-m', 'seed workflow']);
+    await runGit(seedDir, ['push', 'origin', 'HEAD:refs/heads/main']);
+    const baseSha = await runGit(seedDir, ['rev-parse', 'HEAD']);
+
+    await runGit(root, ['clone', bareRepoDir, workDir]);
+    await runGit(workDir, ['checkout', baseSha]);
+    await mkdir(join(workDir, 'docs'), { recursive: true });
+    await runGit(workDir, ['mv', '.github/workflows/ci.yml', 'docs/ci.yml']);
+    await runGit(workDir, ['commit', '-m', 'rename workflow out of .github/workflows']);
+    await runGit(workDir, ['bundle', 'create', bundlePath, `${baseSha}..HEAD`]);
+
+    const { readFile } = await import('node:fs/promises');
+    const bundleBytes = await readFile(bundlePath);
+
+    let caught: unknown;
+    try {
+      await inspectAndPushBundle({
+        taskId: 'task-wf-rename',
+        attemptNo: 1,
+        repo: 'acme/webapp',
+        baseSha,
+        bundleBytes,
+        allowWorkflowEdits: false,
+        remoteUrl: bareRepoDir,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ForbiddenPathModificationError);
+    expect((caught as ForbiddenPathModificationError).forbiddenPaths).toContain(
+      '.github/workflows/ci.yml',
+    );
+
+    const refsAfterReject = await runGit(bareRepoDir, ['for-each-ref', '--format=%(refname)']);
+    expect(refsAfterReject.split(/\r?\n/)).toEqual(['refs/heads/main']);
+  }, 15_000);
 });

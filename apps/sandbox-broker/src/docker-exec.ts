@@ -110,6 +110,19 @@ function demuxDockerStream(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     let buffer = Buffer.alloc(0);
+    let settled = false;
+
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
 
     stream.on('data', (chunk: Buffer | string) => {
       const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
@@ -153,11 +166,15 @@ function demuxDockerStream(
         onLog({ stream: 'stdout', chunk: buffer.toString('utf8') });
         buffer = Buffer.alloc(0);
       }
-      resolve();
+      finishResolve();
+    });
+
+    stream.on('close', () => {
+      finishResolve();
     });
 
     stream.on('error', (err) => {
-      reject(err);
+      finishReject(err);
     });
   });
 }
@@ -390,6 +407,9 @@ export async function extractSingleBundleFromArchive(
 }
 
 function isDockerNotFoundError(err: unknown): boolean {
+  if (err instanceof InvalidBundleArchiveError) {
+    return false;
+  }
   if (!err || typeof err !== 'object') {
     return false;
   }
@@ -479,6 +499,7 @@ export async function executeSandboxContainer(
     const streamDone = demuxDockerStream(attachedStream, (entry) => {
       options.onLog?.(entry);
     });
+    streamDone.catch(() => {});
 
     await container.start();
 

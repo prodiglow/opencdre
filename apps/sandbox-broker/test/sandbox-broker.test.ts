@@ -7,6 +7,7 @@ import {
   InvalidBundleArchiveError,
   createSandboxBrokerApp,
   encodeDockerMuxFrame,
+  executeSandboxContainer,
   extractSingleBundleFromArchive,
   normalizeWorkspaceTar,
   type DockerContainerLike,
@@ -294,5 +295,96 @@ describe('@opencdre/sandbox-broker Security & Container Lifecycle', () => {
     expect(sseText).toContain('event: error');
     expect(sseText).toContain('timed out');
     expect(removeMock).toHaveBeenCalledWith({ force: true, v: true });
+  });
+
+  it('does not swallow InvalidBundleArchiveError when archive entry is named 404.txt', async () => {
+    const removeMock = vi.fn(async () => {});
+    const muxStream = new PassThrough();
+    const evil404Tar = await buildTarBuffer([{ name: '404.txt', content: 'spoofed 404 entry' }]);
+
+    const container: DockerContainerLike = {
+      id: 'ctr-404-entry',
+      putArchive: vi.fn(async () => {}),
+      attach: vi.fn(async () => muxStream),
+      start: vi.fn(async () => {
+        muxStream.end();
+      }),
+      wait: vi.fn(async () => ({ StatusCode: 0 })),
+      getArchive: vi.fn(async () => Readable.from(evil404Tar)),
+      remove: removeMock,
+    };
+
+    await expect(
+      executeSandboxContainer({
+        docker: {
+          ping: async () => 'OK',
+          createContainer: vi.fn(async () => container),
+          listContainers: vi.fn(async () => []),
+          getContainer: vi.fn(() => container),
+        },
+        job: {
+          taskId: 't-404',
+          attemptNo: 1,
+          leaseEpoch: 1,
+          baseSha: 'a'.repeat(40),
+          taskToken: 'jwt-404',
+        },
+      }),
+    ).rejects.toThrow(InvalidBundleArchiveError);
+
+    expect(removeMock).toHaveBeenCalledWith({ force: true, v: true });
+  });
+
+  it('handles stream error on destroy without unhandledRejection when container.start() fails', async () => {
+    const removeMock = vi.fn(async () => {});
+    const attachedStream = new PassThrough();
+    const originalDestroy = attachedStream.destroy.bind(attachedStream);
+    attachedStream.destroy = ((_err?: Error) => {
+      return originalDestroy(new Error('stream aborted during cleanup'));
+    }) as typeof attachedStream.destroy;
+
+    const container: DockerContainerLike = {
+      id: 'ctr-start-fail',
+      putArchive: vi.fn(async () => {}),
+      attach: vi.fn(async () => attachedStream),
+      start: vi.fn(async () => {
+        throw new Error('OCI runtime start failed');
+      }),
+      wait: vi.fn(async () => ({ StatusCode: 0 })),
+      getArchive: vi.fn(async () => Readable.from(Buffer.alloc(0))),
+      remove: removeMock,
+    };
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      await expect(
+        executeSandboxContainer({
+          docker: {
+            ping: async () => 'OK',
+            createContainer: vi.fn(async () => container),
+            listContainers: vi.fn(async () => []),
+            getContainer: vi.fn(() => container),
+          },
+          job: {
+            taskId: 't-start-fail',
+            attemptNo: 1,
+            leaseEpoch: 1,
+            baseSha: 'b'.repeat(40),
+            taskToken: 'jwt-start-fail',
+          },
+        }),
+      ).rejects.toThrow('OCI runtime start failed');
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toHaveLength(0);
+      expect(removeMock).toHaveBeenCalledWith({ force: true, v: true });
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

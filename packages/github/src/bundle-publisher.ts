@@ -68,6 +68,7 @@ export function isForbiddenPath(rawPath: string, allowWorkflowEdits: boolean): b
   if (
     normalized === '.git' ||
     normalized.startsWith('.git/') ||
+    normalized.endsWith('/.git') ||
     normalized.includes('/.git/')
   ) {
     return true;
@@ -271,7 +272,14 @@ export async function inspectAndPushBundle(input: PushBundleInput): Promise<Push
 
     const touchedPaths = new Set<string>();
 
-    const netDiff = await runGitRaw(bareDir, ['diff', '--name-only', '-z', input.baseSha, commitSha]);
+    const netDiff = await runGitRaw(bareDir, [
+      'diff',
+      '--name-only',
+      '--no-renames',
+      '-z',
+      input.baseSha,
+      commitSha,
+    ]);
     for (const p of parseNullDelimitedPaths(netDiff.stdout)) {
       touchedPaths.add(normalizeRepoPath(p));
     }
@@ -291,6 +299,8 @@ export async function inspectAndPushBundle(input: PushBundleInput): Promise<Push
         'diff-tree',
         '--no-commit-id',
         '--name-only',
+        '--no-renames',
+        '--root',
         '-r',
         '-m',
         '-z',
