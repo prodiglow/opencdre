@@ -1,0 +1,30 @@
+{
+  "name": "@opencdre/orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@opencdre/brain": "workspace:*",
+    "@opencdre/crypto": "workspace:*",
+    "@opencdre/db": "workspace:*",
+    "@opencdre/github": "workspace:*",
+    "@opencdre/protocol": "workspace:*",
+    "@opencdre/sandbox": "workspace:*",
+    "pg-boss": "^10.4.2",
+    "tar-stream": "^3.2.2"
+  }
+}
