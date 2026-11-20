@@ -197,27 +197,42 @@ export function resolveModelPricing(
   tier: ModelTier,
   customTable?: Record<string, ModelPricing>,
 ): ModelPricing {
-  const candidates = [
-    `${provider}:${model}`,
-    model,
-    `${provider}:*`,
-    `tier:${tier}`,
-  ];
+  const exactCandidates = [`${provider}:${model}`, model];
 
   if (customTable) {
-    for (const key of candidates) {
+    for (const key of exactCandidates) {
       const found = customTable[key];
       if (found) {
         return found;
       }
     }
+    const customTier = customTable[`tier:${tier}`];
+    if (customTier) {
+      return customTier;
+    }
+    if (tier !== 'embeddings') {
+      const customProviderWildcard = customTable[`${provider}:*`];
+      if (customProviderWildcard) {
+        return customProviderWildcard;
+      }
+    }
   }
 
-  for (const key of candidates) {
+  for (const key of exactCandidates) {
     const found = DEFAULT_PRICING_TABLE[key];
     if (found) {
       return found;
     }
+  }
+
+  const tierDefault = DEFAULT_PRICING_TABLE[`tier:${tier}`];
+  if (tierDefault) {
+    return tierDefault;
+  }
+
+  const providerWildcard = DEFAULT_PRICING_TABLE[`${provider}:*`];
+  if (providerWildcard) {
+    return providerWildcard;
   }
 
   return DEFAULT_PRICING_TABLE['tier:balanced']!;

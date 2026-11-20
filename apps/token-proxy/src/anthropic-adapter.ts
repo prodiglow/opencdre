@@ -82,6 +82,24 @@ export class SseParser {
   }
 }
 
+export function sumAnthropicInputTokens(
+  usage: Record<string, unknown> | undefined,
+): number | null {
+  if (!usage) {
+    return null;
+  }
+  const hasBase = typeof usage['input_tokens'] === 'number';
+  const hasCacheCreate = typeof usage['cache_creation_input_tokens'] === 'number';
+  const hasCacheRead = typeof usage['cache_read_input_tokens'] === 'number';
+  if (!hasBase && !hasCacheCreate && !hasCacheRead) {
+    return null;
+  }
+  const base = hasBase ? (usage['input_tokens'] as number) : 0;
+  const cacheCreate = hasCacheCreate ? (usage['cache_creation_input_tokens'] as number) : 0;
+  const cacheRead = hasCacheRead ? (usage['cache_read_input_tokens'] as number) : 0;
+  return base + cacheCreate + cacheRead;
+}
+
 export class AnthropicUsageTracker {
   private readonly parser = new SseParser();
   inputTokens = 0;
@@ -118,16 +136,9 @@ export class AnthropicUsageTracker {
     if (eventType === 'message_start') {
       const usage = parsed['message']?.['usage'] as Record<string, unknown> | undefined;
       if (usage) {
-        if (typeof usage['input_tokens'] === 'number') {
-          const cacheCreate =
-            typeof usage['cache_creation_input_tokens'] === 'number'
-              ? usage['cache_creation_input_tokens']
-              : 0;
-          const cacheRead =
-            typeof usage['cache_read_input_tokens'] === 'number'
-              ? usage['cache_read_input_tokens']
-              : 0;
-          this.inputTokens = usage['input_tokens'] + cacheCreate + cacheRead;
+        const totalIn = sumAnthropicInputTokens(usage);
+        if (totalIn !== null) {
+          this.inputTokens = totalIn;
         }
         if (typeof usage['output_tokens'] === 'number' && this.outputTokens === 0) {
           this.outputTokens = usage['output_tokens'];
@@ -136,8 +147,9 @@ export class AnthropicUsageTracker {
     } else if (eventType === 'message_delta') {
       const usage = parsed['usage'] as Record<string, unknown> | undefined;
       if (usage) {
-        if (typeof usage['input_tokens'] === 'number') {
-          this.inputTokens = usage['input_tokens'];
+        const totalIn = sumAnthropicInputTokens(usage);
+        if (totalIn !== null) {
+          this.inputTokens = totalIn;
         }
         if (typeof usage['output_tokens'] === 'number') {
           this.outputTokens = usage['output_tokens'];
@@ -660,6 +672,60 @@ export class OpenAiToAnthropicSseTranslator {
   }
 }
 
+function parseToolArgumentsJson(rawArgs: unknown): unknown {
+  if (rawArgs && typeof rawArgs === 'object') {
+    return rawArgs;
+  }
+  if (typeof rawArgs === 'string' && rawArgs.trim().length > 0) {
+    try {
+      return JSON.parse(rawArgs);
+    } catch {
+      return { raw: rawArgs };
+    }
+  }
+  return {};
+}
+
+function appendAnthropicUserBlock(
+  anthropicMessages: Array<Record<string, unknown>>,
+  block: Record<string, unknown>,
+): void {
+  const last = anthropicMessages[anthropicMessages.length - 1];
+  if (last && last['role'] === 'user') {
+    if (Array.isArray(last['content'])) {
+      (last['content'] as Array<Record<string, unknown>>).push(block);
+      return;
+    }
+    if (typeof last['content'] === 'string') {
+      last['content'] = [
+        ...(last['content'].length > 0 ? [{ type: 'text', text: last['content'] }] : []),
+        block,
+      ];
+      return;
+    }
+  }
+  anthropicMessages.push({
+    role: 'user',
+    content: [block],
+  });
+}
+
+function extractOpenAiMessageText(content: unknown): string {
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return '';
+  }
+  const parts: string[] = [];
+  for (const part of content) {
+    if (part && typeof part === 'object' && (part as any).type === 'text') {
+      parts.push(String((part as any).text ?? ''));
+    }
+  }
+  return parts.join('');
+}
+
 /**
  * Translates an OpenAI `/v1/chat/completions` request body to Anthropic `/v1/messages` format
  * when an OpenAI-protocol request routes to a native `anthropic` provider key.
@@ -679,15 +745,69 @@ export function openAiToAnthropicRequest(
     const m = msg as Record<string, unknown>;
     const role = String(m['role'] ?? 'user');
     if (role === 'system' || role === 'developer') {
-      if (typeof m['content'] === 'string') {
-        systemParts.push(m['content']);
+      const sysText = extractOpenAiMessageText(m['content']);
+      if (sysText.length > 0) {
+        systemParts.push(sysText);
       }
       continue;
     }
-    anthropicMessages.push({
-      role: role === 'assistant' ? 'assistant' : 'user',
-      content: m['content'] ?? '',
-    });
+
+    if (role === 'tool') {
+      const toolResultBlock: Record<string, unknown> = {
+        type: 'tool_result',
+        tool_use_id: String(m['tool_call_id'] ?? ''),
+        content: extractOpenAiMessageText(m['content']),
+      };
+      appendAnthropicUserBlock(anthropicMessages, toolResultBlock);
+      continue;
+    }
+
+    if (role === 'assistant') {
+      const contentBlocks: Array<Record<string, unknown>> = [];
+      const text = extractOpenAiMessageText(m['content']);
+      if (text.length > 0) {
+        contentBlocks.push({ type: 'text', text });
+      }
+      if (Array.isArray(m['tool_calls'])) {
+        for (const tc of m['tool_calls'] as Array<Record<string, any>>) {
+          const fn = (tc?.['function'] ?? {}) as Record<string, unknown>;
+          contentBlocks.push({
+            type: 'tool_use',
+            id: String(tc?.['id'] ?? ''),
+            name: String(fn['name'] ?? ''),
+            input: parseToolArgumentsJson(fn['arguments']),
+          });
+        }
+      }
+      anthropicMessages.push({
+        role: 'assistant',
+        content: contentBlocks.length > 0 ? contentBlocks : '',
+      });
+      continue;
+    }
+
+    const content = m['content'];
+    if (typeof content === 'string') {
+      const last = anthropicMessages[anthropicMessages.length - 1];
+      if (last && last['role'] === 'user') {
+        appendAnthropicUserBlock(anthropicMessages, { type: 'text', text: content });
+      } else {
+        anthropicMessages.push({ role: 'user', content });
+      }
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        if (!part || typeof part !== 'object') continue;
+        const p = part as Record<string, unknown>;
+        if (p['type'] === 'text') {
+          appendAnthropicUserBlock(anthropicMessages, {
+            type: 'text',
+            text: String(p['text'] ?? ''),
+          });
+        }
+      }
+    } else {
+      anthropicMessages.push({ role: 'user', content: '' });
+    }
   }
 
   const out: Record<string, unknown> = {
@@ -708,6 +828,36 @@ export function openAiToAnthropicRequest(
   if (body['stop'] !== undefined) {
     out['stop_sequences'] = Array.isArray(body['stop']) ? body['stop'] : [body['stop']];
   }
+  if (Array.isArray(body['tools']) && body['tools'].length > 0) {
+    out['tools'] = body['tools'].map((tool) => {
+      const t = (tool ?? {}) as Record<string, any>;
+      const fn = (t['function'] ?? t) as Record<string, unknown>;
+      const mapped: Record<string, unknown> = {
+        name: String(fn['name'] ?? ''),
+        input_schema: fn['parameters'] ?? { type: 'object', properties: {} },
+      };
+      if (typeof fn['description'] === 'string') {
+        mapped['description'] = fn['description'];
+      }
+      return mapped;
+    });
+  }
+  if (body['tool_choice'] !== undefined) {
+    const tc = body['tool_choice'];
+    if (tc === 'auto') {
+      out['tool_choice'] = { type: 'auto' };
+    } else if (tc === 'required') {
+      out['tool_choice'] = { type: 'any' };
+    } else if (tc === 'none') {
+      out['tool_choice'] = { type: 'none' };
+    } else if (tc && typeof tc === 'object') {
+      const obj = tc as Record<string, any>;
+      const name = obj['function']?.['name'] ?? obj['name'];
+      if (typeof name === 'string' && name.length > 0) {
+        out['tool_choice'] = { type: 'tool', name };
+      }
+    }
+  }
   return out;
 }
 
@@ -719,11 +869,42 @@ export function anthropicToOpenAiResponse(
   requestedModel: string,
 ): { body: Record<string, unknown>; usage: TokenUsage } {
   const text = extractTextFromAnthropicContent(anthropicJson['content']);
+  const toolCalls: Array<Record<string, unknown>> = [];
+  if (Array.isArray(anthropicJson['content'])) {
+    for (const block of anthropicJson['content'] as Array<Record<string, unknown>>) {
+      if (block && block['type'] === 'tool_use') {
+        toolCalls.push({
+          id: String(block['id'] ?? ''),
+          type: 'function',
+          function: {
+            name: String(block['name'] ?? ''),
+            arguments: JSON.stringify(block['input'] ?? {}),
+          },
+        });
+      }
+    }
+  }
+
   const rawUsage = anthropicJson['usage'] as Record<string, unknown> | undefined;
-  const inputTokens =
-    typeof rawUsage?.['input_tokens'] === 'number' ? rawUsage['input_tokens'] : 0;
+  const inputTokens = sumAnthropicInputTokens(rawUsage) ?? 0;
   const outputTokens =
     typeof rawUsage?.['output_tokens'] === 'number' ? rawUsage['output_tokens'] : 0;
+
+  const message: Record<string, unknown> = {
+    role: 'assistant',
+    content: text.length > 0 ? text : toolCalls.length > 0 ? null : '',
+  };
+  if (toolCalls.length > 0) {
+    message['tool_calls'] = toolCalls;
+  }
+
+  const stopReason = anthropicJson['stop_reason'];
+  const finishReason =
+    stopReason === 'max_tokens'
+      ? 'length'
+      : stopReason === 'tool_use'
+        ? 'tool_calls'
+        : 'stop';
 
   return {
     body: {
@@ -734,9 +915,8 @@ export function anthropicToOpenAiResponse(
       choices: [
         {
           index: 0,
-          message: { role: 'assistant', content: text },
-          finish_reason:
-            anthropicJson['stop_reason'] === 'max_tokens' ? 'length' : 'stop',
+          message,
+          finish_reason: finishReason,
         },
       ],
       usage: {
@@ -758,6 +938,8 @@ export class AnthropicToOpenAiSseTranslator {
   private readonly encoder = new TextEncoder();
   private messageId = 'chatcmpl_proxy';
   private finishReason: 'stop' | 'length' | 'tool_calls' = 'stop';
+  private readonly toolCallIndices = new Map<number, number>();
+  private nextToolCallIndex = 0;
   private finished = false;
   inputTokens = 0;
   outputTokens = 0;
@@ -827,19 +1009,56 @@ export class AnthropicToOpenAiSseTranslator {
         this.messageId = parsed['message']['id'];
       }
       const usage = parsed['message']?.['usage'] as Record<string, unknown> | undefined;
-      if (usage && typeof usage['input_tokens'] === 'number') {
-        const cacheCreate =
-          typeof usage['cache_creation_input_tokens'] === 'number'
-            ? usage['cache_creation_input_tokens']
-            : 0;
-        const cacheRead =
-          typeof usage['cache_read_input_tokens'] === 'number'
-            ? usage['cache_read_input_tokens']
-            : 0;
-        this.inputTokens = usage['input_tokens'] + cacheCreate + cacheRead;
+      const totalIn = sumAnthropicInputTokens(usage);
+      if (totalIn !== null) {
+        this.inputTokens = totalIn;
+      }
+    } else if (eventType === 'content_block_start') {
+      const contentBlock = parsed['content_block'] as Record<string, unknown> | undefined;
+      if (contentBlock?.['type'] === 'tool_use') {
+        const blockIndex = typeof parsed['index'] === 'number' ? parsed['index'] : 0;
+        const toolCallIndex = this.nextToolCallIndex++;
+        this.toolCallIndices.set(blockIndex, toolCallIndex);
+        const initialInput = contentBlock['input'];
+        const initialArgs =
+          initialInput &&
+          typeof initialInput === 'object' &&
+          Object.keys(initialInput as Record<string, unknown>).length > 0
+            ? JSON.stringify(initialInput)
+            : '';
+        out.push(
+          this.encoder.encode(
+            `data: ${JSON.stringify({
+              id: this.messageId,
+              object: 'chat.completion.chunk',
+              model: this.requestedModel,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    tool_calls: [
+                      {
+                        index: toolCallIndex,
+                        id: String(contentBlock['id'] ?? ''),
+                        type: 'function',
+                        function: {
+                          name: String(contentBlock['name'] ?? ''),
+                          arguments: initialArgs,
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+          ),
+        );
       }
     } else if (eventType === 'content_block_delta') {
-      const text = parsed['delta']?.['text'];
+      const delta = parsed['delta'] as Record<string, unknown> | undefined;
+      const text = delta?.['text'];
       if (typeof text === 'string' && text.length > 0) {
         out.push(
           this.encoder.encode(
@@ -848,6 +1067,34 @@ export class AnthropicToOpenAiSseTranslator {
               object: 'chat.completion.chunk',
               model: this.requestedModel,
               choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+            })}\n\n`,
+          ),
+        );
+      }
+      const partialJson = delta?.['partial_json'];
+      if (delta?.['type'] === 'input_json_delta' && typeof partialJson === 'string') {
+        const blockIndex = typeof parsed['index'] === 'number' ? parsed['index'] : 0;
+        const toolCallIndex = this.toolCallIndices.get(blockIndex) ?? 0;
+        out.push(
+          this.encoder.encode(
+            `data: ${JSON.stringify({
+              id: this.messageId,
+              object: 'chat.completion.chunk',
+              model: this.requestedModel,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: toolCallIndex,
+                        function: { arguments: partialJson },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
             })}\n\n`,
           ),
         );
@@ -861,8 +1108,9 @@ export class AnthropicToOpenAiSseTranslator {
       }
       const usage = parsed['usage'] as Record<string, unknown> | undefined;
       if (usage) {
-        if (typeof usage['input_tokens'] === 'number') {
-          this.inputTokens = usage['input_tokens'];
+        const totalIn = sumAnthropicInputTokens(usage);
+        if (totalIn !== null) {
+          this.inputTokens = totalIn;
         }
         if (typeof usage['output_tokens'] === 'number') {
           this.outputTokens = usage['output_tokens'];

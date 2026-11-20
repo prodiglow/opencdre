@@ -9,6 +9,7 @@ import {
   anthropicToOpenAiResponse,
   openAiToAnthropicRequest,
   openAiToAnthropicResponse,
+  sumAnthropicInputTokens,
   type TokenUsage,
 } from './anthropic-adapter.js';
 import {
@@ -942,10 +943,7 @@ function normalizeNonStreamingResponse(
   if (endpoint === 'messages') {
     if (wireProtocol === 'anthropic') {
       const rawUsage = parsedJson['usage'] as Record<string, unknown> | undefined;
-      const inputTokens =
-        typeof rawUsage?.['input_tokens'] === 'number'
-          ? rawUsage['input_tokens']
-          : fallbackInputTokens;
+      const inputTokens = sumAnthropicInputTokens(rawUsage) ?? fallbackInputTokens;
       const outputTokens =
         typeof rawUsage?.['output_tokens'] === 'number' ? rawUsage['output_tokens'] : 0;
       return { body: parsedJson, usage: { inputTokens, outputTokens } };

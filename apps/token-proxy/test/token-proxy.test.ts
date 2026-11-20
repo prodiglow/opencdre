@@ -10,10 +10,13 @@ import { createTestDb, type TestDb } from '@opencdre/db/testing';
 import type { TaskTokenClaims } from '@opencdre/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AnthropicUsageTracker,
+  DEFAULT_PRICING_TABLE,
   createTokenProxyApp,
   reapExpiredReservations,
   releaseReservation,
   reserveBudget,
+  resolveModelPricing,
   runTransaction,
   settleReservation,
   startReservationReaper,
@@ -1356,5 +1359,421 @@ describe('@opencdre/token-proxy', () => {
     expect(res.status).toBe(502);
     const body = (await res.json()) as { error?: { code?: string } };
     expect(body.error?.code).toBe('KEY_DECRYPT_ERROR');
+  });
+
+  it('test_resolve_model_pricing_prefers_tier_defaults_over_provider_wildcards', () => {
+    const frontierPricing = resolveModelPricing(
+      'openrouter',
+      'anthropic/claude-opus-4-1',
+      'frontier',
+    );
+    expect(frontierPricing).toEqual(DEFAULT_PRICING_TABLE['tier:frontier']);
+    expect(frontierPricing).toEqual({
+      inputMicroUsdPer1MTokens: 15_000_000n,
+      outputMicroUsdPer1MTokens: 75_000_000n,
+    });
+
+    const embeddingPricing = resolveModelPricing(
+      'openai',
+      'text-embedding-custom-v4',
+      'embeddings',
+    );
+    expect(embeddingPricing).toEqual(DEFAULT_PRICING_TABLE['tier:embeddings']);
+    expect(embeddingPricing).toEqual({
+      inputMicroUsdPer1MTokens: 130_000n,
+      outputMicroUsdPer1MTokens: 0n,
+    });
+
+    // Exact catalogued entry still takes priority over tier defaults
+    expect(resolveModelPricing('openai', 'text-embedding-3-small', 'embeddings')).toEqual(
+      DEFAULT_PRICING_TABLE['openai:text-embedding-3-small'],
+    );
+  });
+
+  it('test_non_streaming_anthropic_and_message_delta_sum_cache_tokens', async () => {
+    const db = await setupProxyDb();
+    const { privateKeyPem, publicKeyPem } = makeEd25519Pair();
+    const { activeKeyId, keyring } = makeKeyring();
+
+    const orgId = randomUUID();
+    const squadId = randomUUID();
+    const taskId = randomUUID();
+    const budgetKey = `task:${taskId}`;
+
+    const anthropicUpstream = await startNodeServer(async (req, res) => {
+      await readNodeRequestBody(req);
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/json');
+      res.end(
+        JSON.stringify({
+          id: 'msg_cache_nonstream',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-3-5-sonnet-20241022',
+          content: [{ type: 'text', text: 'cached ok' }],
+          stop_reason: 'end_turn',
+          usage: {
+            input_tokens: 100,
+            cache_creation_input_tokens: 250,
+            cache_read_input_tokens: 150,
+            output_tokens: 40,
+          },
+        }),
+      );
+    });
+    cleanups.push(() => anthropicUpstream.close());
+
+    await seedProviderKey(db, keyring, activeKeyId, {
+      orgId,
+      provider: 'anthropic',
+      tier: 'balanced',
+      model: 'claude-3-5-sonnet-20241022',
+      baseUrl: anthropicUpstream.url,
+      apiKey: 'sk-ant-cache-test',
+    });
+
+    const app = createTokenProxyApp({
+      proxyPool: db.proxyPool,
+      taskTokenPublicKeyPem: publicKeyPem,
+      vaultMasterKeyring: keyring,
+      pricingTable: {
+        'anthropic:claude-3-5-sonnet-20241022': {
+          inputMicroUsdPer1MTokens: 3_000_000n,
+          outputMicroUsdPer1MTokens: 15_000_000n,
+        },
+      },
+    });
+
+    const token = await signTaskToken(privateKeyPem, {
+      org_id: orgId,
+      squad_id: squadId,
+      task_id: taskId,
+      budget_key: budgetKey,
+      max_budget_micro_usd: 500_000,
+      allowed_models: ['claude-3-5-sonnet-20241022'],
+      exp: Math.floor(Date.now() / 1000) + 300,
+    });
+
+    // 1. Direct non-streaming /v1/messages sums 100 + 250 + 150 = 500 input tokens
+    const msgRes = await app.request('http://proxy.local/v1/messages', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': token,
+      },
+      body: JSON.stringify({
+        model: 'claude-3-5-sonnet-20241022',
+        max_tokens: 128,
+        stream: false,
+        messages: [{ role: 'user', content: 'cache check 1' }],
+      }),
+    });
+    expect(msgRes.status).toBe(200);
+
+    // 2. Non-streaming /v1/chat/completions -> anthropic sums 500 input tokens into prompt_tokens & ledger
+    const chatRes = await app.request('http://proxy.local/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        model: 'claude-3-5-sonnet-20241022',
+        max_tokens: 128,
+        stream: false,
+        messages: [{ role: 'user', content: 'cache check 2' }],
+      }),
+    });
+    expect(chatRes.status).toBe(200);
+    const chatJson = (await chatRes.json()) as {
+      usage: { prompt_tokens: number; completion_tokens: number };
+    };
+    expect(chatJson.usage.prompt_tokens).toBe(500);
+    expect(chatJson.usage.completion_tokens).toBe(40);
+
+    const ledgerRes = await db.proxyPool.query<{
+      input_tokens: number;
+      output_tokens: number;
+      cost_micro_usd: string | number;
+    }>(
+      'SELECT input_tokens, output_tokens, cost_micro_usd FROM usage_ledger WHERE budget_key = $1 ORDER BY created_at ASC',
+      [budgetKey],
+    );
+    expect(ledgerRes.rows).toHaveLength(2);
+    for (const row of ledgerRes.rows) {
+      expect(row.input_tokens).toBe(500);
+      expect(row.output_tokens).toBe(40);
+      // 500 * 3 + 40 * 15 = 1500 + 600 = 2100 micro_usd
+      expect(BigInt(row.cost_micro_usd)).toBe(2100n);
+    }
+
+    // 3. SSE message_delta also sums cache_creation_input_tokens + cache_read_input_tokens
+    const tracker = new AnthropicUsageTracker();
+    const enc = new TextEncoder();
+    tracker.feed(
+      enc.encode(
+        'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+      ),
+    );
+    tracker.feed(
+      enc.encode(
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":20,"cache_creation_input_tokens":30,"cache_read_input_tokens":50,"output_tokens":15}}\n\n',
+      ),
+    );
+    expect(tracker.flush()).toEqual({ inputTokens: 100, outputTokens: 15 });
+  });
+
+  it('test_openai_chat_completions_anthropic_tool_calling_roundtrip', async () => {
+    const db = await setupProxyDb();
+    const { privateKeyPem, publicKeyPem } = makeEd25519Pair();
+    const { activeKeyId, keyring } = makeKeyring();
+
+    const orgId = randomUUID();
+    const squadId = randomUUID();
+    const taskId = randomUUID();
+    const budgetKey = `task:${taskId}`;
+
+    const observedUpstreamBodies: Array<Record<string, unknown>> = [];
+    const anthropicUpstream = await startNodeServer(async (req, res) => {
+      const parsed = JSON.parse(await readNodeRequestBody(req)) as Record<string, unknown>;
+      observedUpstreamBodies.push(parsed);
+
+      if (parsed['stream'] === true) {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'text/event-stream; charset=utf-8');
+        res.write(
+          'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_tool_sse","usage":{"input_tokens":60,"cache_read_input_tokens":40,"output_tokens":1}}}\n\n',
+        );
+        res.write(
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_sse_1","name":"get_weather","input":{}}}\n\n',
+        );
+        res.write(
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"city\\":\\""}}\n\n',
+        );
+        res.write(
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"Riyadh\\"}"}}\n\n',
+        );
+        res.write('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n');
+        res.write(
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":20}}\n\n',
+        );
+        res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+        res.end();
+        return;
+      }
+
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/json');
+      res.end(
+        JSON.stringify({
+          id: 'msg_tool_1',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-3-5-sonnet-20241022',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu_123',
+              name: 'get_weather',
+              input: { city: 'Dubai' },
+            },
+          ],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 75, output_tokens: 18 },
+        }),
+      );
+    });
+    cleanups.push(() => anthropicUpstream.close());
+
+    await seedProviderKey(db, keyring, activeKeyId, {
+      orgId,
+      provider: 'anthropic',
+      tier: 'balanced',
+      model: 'claude-3-5-sonnet-20241022',
+      baseUrl: anthropicUpstream.url,
+      apiKey: 'sk-ant-tools',
+    });
+
+    const app = createTokenProxyApp({
+      proxyPool: db.proxyPool,
+      taskTokenPublicKeyPem: publicKeyPem,
+      vaultMasterKeyring: keyring,
+    });
+
+    const token = await signTaskToken(privateKeyPem, {
+      org_id: orgId,
+      squad_id: squadId,
+      task_id: taskId,
+      budget_key: budgetKey,
+      max_budget_micro_usd: 500_000,
+      allowed_models: ['claude-3-5-sonnet-20241022'],
+      exp: Math.floor(Date.now() / 1000) + 300,
+    });
+
+    // 1. Non-streaming OpenAI request with tools, tool_choice, prior tool_calls + tool result
+    const res = await app.request('http://proxy.local/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        model: 'claude-3-5-sonnet-20241022',
+        max_tokens: 256,
+        stream: false,
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'get_weather',
+              description: 'Get weather by city',
+              parameters: {
+                type: 'object',
+                properties: { city: { type: 'string' } },
+                required: ['city'],
+              },
+            },
+          },
+        ],
+        tool_choice: { type: 'function', function: { name: 'get_weather' } },
+        messages: [
+          { role: 'user', content: 'Check Abu Dhabi and Dubai' },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'toolu_prev',
+                type: 'function',
+                function: { name: 'get_weather', arguments: '{"city":"Abu Dhabi"}' },
+              },
+            ],
+          },
+          {
+            role: 'tool',
+            tool_call_id: 'toolu_prev',
+            content: '{"temp_c":31}',
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      choices: Array<{
+        finish_reason: string;
+        message: {
+          content: string | null;
+          tool_calls?: Array<{
+            id: string;
+            type: string;
+            function: { name: string; arguments: string };
+          }>;
+        };
+      }>;
+    };
+
+    expect(observedUpstreamBodies[0]?.['tools']).toEqual([
+      {
+        name: 'get_weather',
+        description: 'Get weather by city',
+        input_schema: {
+          type: 'object',
+          properties: { city: { type: 'string' } },
+          required: ['city'],
+        },
+      },
+    ]);
+    expect(observedUpstreamBodies[0]?.['tool_choice']).toEqual({
+      type: 'tool',
+      name: 'get_weather',
+    });
+    expect(observedUpstreamBodies[0]?.['messages']).toEqual([
+      { role: 'user', content: 'Check Abu Dhabi and Dubai' },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_prev',
+            name: 'get_weather',
+            input: { city: 'Abu Dhabi' },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_prev',
+            content: '{"temp_c":31}',
+          },
+        ],
+      },
+    ]);
+
+    expect(json.choices[0]?.finish_reason).toBe('tool_calls');
+    expect(json.choices[0]?.message.content).toBeNull();
+    expect(json.choices[0]?.message.tool_calls).toEqual([
+      {
+        id: 'toolu_123',
+        type: 'function',
+        function: { name: 'get_weather', arguments: '{"city":"Dubai"}' },
+      },
+    ]);
+
+    // 2. Streaming SSE tool_use -> OpenAI delta.tool_calls translation
+    const sseRes = await app.request('http://proxy.local/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        model: 'claude-3-5-sonnet-20241022',
+        max_tokens: 256,
+        stream: true,
+        tool_choice: 'auto',
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'get_weather',
+              parameters: { type: 'object', properties: { city: { type: 'string' } } },
+            },
+          },
+        ],
+        messages: [{ role: 'user', content: 'Weather in Riyadh?' }],
+      }),
+    });
+
+    expect(sseRes.status).toBe(200);
+    const sseBody = await sseRes.text();
+    const dataPayloads = sseBody
+      .split('\n\n')
+      .map((frame) => frame.trim())
+      .filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]')
+      .map((frame) => JSON.parse(frame.slice(6)) as Record<string, any>);
+
+    const deltas = dataPayloads.flatMap(
+      (chunk) => chunk['choices']?.[0]?.['delta']?.['tool_calls'] ?? [],
+    );
+    expect(deltas[0]).toMatchObject({
+      index: 0,
+      id: 'toolu_sse_1',
+      type: 'function',
+      function: { name: 'get_weather' },
+    });
+    const combinedArgs = deltas.map((d: any) => d.function?.arguments ?? '').join('');
+    expect(JSON.parse(combinedArgs)).toEqual({ city: 'Riyadh' });
+
+    const finalChunk = dataPayloads[dataPayloads.length - 1];
+    expect(finalChunk?.['choices']?.[0]?.['finish_reason']).toBe('tool_calls');
+    expect(finalChunk?.['usage']).toEqual({
+      prompt_tokens: 100,
+      completion_tokens: 20,
+      total_tokens: 120,
+    });
   });
 });

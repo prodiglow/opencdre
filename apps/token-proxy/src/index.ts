@@ -43,6 +43,7 @@ export {
   anthropicToOpenAiResponse,
   openAiToAnthropicRequest,
   openAiToAnthropicResponse,
+  sumAnthropicInputTokens,
   type SseEvent,
   type TokenUsage,
 } from './anthropic-adapter.js';
